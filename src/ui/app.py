@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import difflib
 import html
+import inspect
+import math
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -12,6 +15,7 @@ from typing import Any
 
 import gradio as gr
 import numpy as np
+from scipy.signal import resample_poly
 
 from src.config import DEFAULT_SCENARIOS, LEVEL_PARAMS, SAMPLE_RATE, Settings
 from src.core.schemas import (
@@ -27,6 +31,9 @@ from src.core.state_machine import StateMachine, SystemState
 
 
 DEFAULT_FOLDERS: list[str] = ["General", "Trabajo y Estudios", "Viajes y Ocio"]
+
+# Intervalo del gr.Timer de silencio (2.0-3.0 s para evitar parpadeo del chat).
+SILENCE_TIMER_INTERVAL_SEC: float = 2.5
 
 CUSTOM_CSS = """
 *, *::before, *::after {
@@ -372,6 +379,7 @@ class ChatThread:
     profile: SessionProfile
     messages: list[ChatMessage] = field(default_factory=list)
     error_cards: list[tuple[int, str, VisualCard]] = field(default_factory=list)
+    reengagement_sent: bool = False
 
 
 class UISessionState:
@@ -615,12 +623,141 @@ def _ensure_audio_16k_mono(audio_tuple: tuple[int, np.ndarray] | None) -> np.nda
             audio = audio / peak
 
     if sr != SAMPLE_RATE and len(audio) > 0:
-        target_len = int(round(len(audio) * SAMPLE_RATE / sr))
-        old_idx = np.linspace(0, len(audio) - 1, num=len(audio))
-        new_idx = np.linspace(0, len(audio) - 1, num=target_len)
-        audio = np.interp(new_idx, old_idx, audio).astype(np.float32)
+        # Re-muestreo polifásico con filtro anti-aliasing (p. ej. 48 kHz -> 16 kHz).
+        divisor = math.gcd(int(sr), SAMPLE_RATE)
+        audio = resample_poly(audio, SAMPLE_RATE // divisor, int(sr) // divisor).astype(
+            np.float32
+        )
 
     return np.clip(audio, -1.0, 1.0)
+
+
+def _skip() -> Any:
+    """Actualización nula: no re-renderiza el componente (gr.skip, o gr.update() en Gradio antiguo)."""
+    skip_fn = getattr(gr, "skip", None)
+    return skip_fn() if callable(skip_fn) else gr.update()
+
+
+class _SharedPipeline:
+    """Instancias únicas de VAD / STT / Orchestrator / TTS compartidas por todas las sesiones."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.vad: Any = None
+        self.stt: Any = None
+        self.orchestrator: Any = None
+        self.tts: Any = None
+        self.built = False
+        self.warmed = False
+
+
+_SHARED = _SharedPipeline()
+
+
+def _build_shared_pipeline() -> _SharedPipeline:
+    """Construye una sola vez los componentes de Capa 2 y 3 (tolerante a módulos aún no fusionados)."""
+    with _SHARED.lock:
+        if _SHARED.built:
+            return _SHARED
+        settings = Settings()
+
+        try:
+            from src.audio.vad import VoiceActivityDetector
+
+            try:
+                _SHARED.vad = VoiceActivityDetector(sample_rate=SAMPLE_RATE)
+            except TypeError:
+                _SHARED.vad = VoiceActivityDetector()
+        except ImportError:
+            _SHARED.vad = None
+
+        try:
+            from src.audio.stt import FasterWhisperSTT
+
+            try:
+                _SHARED.stt = FasterWhisperSTT(
+                    model_size=settings.whisper_model_size,
+                    device=os.getenv("WHISPER_DEVICE") or "auto",
+                )
+            except TypeError:
+                _SHARED.stt = FasterWhisperSTT()
+        except ImportError:
+            _SHARED.stt = None
+
+        try:
+            from src.core.orchestrator import CognitiveOrchestrator
+
+            try:
+                _SHARED.orchestrator = CognitiveOrchestrator(settings=settings)
+            except TypeError:
+                _SHARED.orchestrator = CognitiveOrchestrator()
+        except ImportError:
+            _SHARED.orchestrator = None
+
+        try:
+            from src.audio.tts import PiperTTSEngine
+
+            try:
+                _SHARED.tts = PiperTTSEngine(settings=settings)
+            except TypeError:
+                _SHARED.tts = PiperTTSEngine()
+        except ImportError:
+            _SHARED.tts = None
+
+        _SHARED.built = True
+        return _SHARED
+
+
+def warmup_shared_pipeline() -> None:
+    """Pre-calienta STT / Orchestrator / TTS al arrancar (usa warmup() de cada capa si existe)."""
+    shared = _build_shared_pipeline()
+    if shared.warmed:
+        return
+    for name in ("stt", "orchestrator", "tts"):
+        component = getattr(shared, name)
+        warmup_fn = getattr(component, "warmup", None)
+        if callable(warmup_fn):
+            try:
+                warmup_fn()
+            except Exception as exc:  # noqa: BLE001 - el warmup nunca debe impedir arrancar la UI
+                print(f"[YARNA] Warmup de '{name}' omitido: {exc}")
+    shared.warmed = True
+
+
+def _attach_shared_components(session: UISessionState) -> None:
+    """Asigna a la sesión los componentes compartidos que aún no tenga."""
+    shared = _build_shared_pipeline()
+    for name in ("vad", "stt", "orchestrator", "tts"):
+        if getattr(session, name) is None:
+            setattr(session, name, getattr(shared, name))
+
+
+def _reset_orchestrator_history(session: UISessionState) -> None:
+    """Limpia el historial del LLM al crear o cambiar de chat."""
+    orchestrator = session.orchestrator
+    if orchestrator is None and _SHARED.built:
+        orchestrator = _SHARED.orchestrator
+    reset_fn = getattr(orchestrator, "reset_history", None)
+    if callable(reset_fn):
+        try:
+            reset_fn()
+        except NotImplementedError:
+            pass
+
+
+def _to_int16_audio(tts_audio: tuple[int, np.ndarray] | None) -> tuple[int, np.ndarray] | None:
+    """Convierte el audio TTS float32 [-1, 1] a int16 para gr.Audio (evita aviso de conversión)."""
+    if tts_audio is None:
+        return None
+    sr, pcm = tts_audio
+    pcm = np.asarray(pcm)
+    if pcm.dtype == np.int16:
+        return sr, pcm
+    if np.issubdtype(pcm.dtype, np.floating):
+        pcm = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+    else:
+        pcm = pcm.astype(np.int16)
+    return sr, pcm
 
 
 def _safe_fsm_transition(fsm: StateMachine, action: str) -> SystemState:
@@ -674,38 +811,12 @@ def _run_pipeline_turn(
     audio_16k: np.ndarray,
 ) -> tuple[TutorResponse, tuple[int, np.ndarray] | None]:
     """Conecta [VAD -> STT -> Orchestrator -> TTS] con fallback realista si aún no están fusionados."""
-    settings = Settings()
     level_cfg = LEVEL_PARAMS[chat.profile.level.value]
 
     try:
-        from src.audio.stt import FasterWhisperSTT
-        from src.audio.tts import PiperTTSEngine
-        from src.audio.vad import VoiceActivityDetector
-        from src.core.orchestrator import CognitiveOrchestrator
-
-        if session.vad is None:
-            try:
-                session.vad = VoiceActivityDetector(sample_rate=SAMPLE_RATE)
-            except TypeError:
-                session.vad = VoiceActivityDetector()
-        if session.stt is None:
-            try:
-                session.stt = FasterWhisperSTT(
-                    model_size=settings.whisper_model_size,
-                    device=os.getenv("WHISPER_DEVICE") or "auto",
-                )
-            except TypeError:
-                session.stt = FasterWhisperSTT()
-        if session.orchestrator is None:
-            try:
-                session.orchestrator = CognitiveOrchestrator(settings=settings)
-            except TypeError:
-                session.orchestrator = CognitiveOrchestrator()
-        if session.tts is None:
-            try:
-                session.tts = PiperTTSEngine(settings=settings)
-            except TypeError:
-                session.tts = PiperTTSEngine()
+        _attach_shared_components(session)
+        if None in (session.vad, session.stt, session.orchestrator, session.tts):
+            raise ImportError("Pipeline real no disponible")
 
         level_key = chat.profile.level.value
         if hasattr(session.vad, "extract_speech_segment"):
@@ -801,6 +912,8 @@ def start_new_chat_from_setup(
     session.chats[new_thread.chat_id] = new_thread
     session.active_chat_id = new_thread.chat_id
     session.selected_folder_filter = "Todas"
+    new_thread.reengagement_sent = False
+    _reset_orchestrator_history(session)
 
     state = _safe_fsm_transition(session.fsm, "start_session")
     session.last_activity_ts = time.monotonic()
@@ -868,6 +981,7 @@ def switch_chat_handler(selected_chat_id: str, session: UISessionState):
     if chat is None:
         return session, gr.update(), gr.update(), gr.update(), gr.update()
 
+    _reset_orchestrator_history(session)
     state = _safe_fsm_transition(session.fsm, "start_session")
     session.last_activity_ts = time.monotonic()
     return (
@@ -893,6 +1007,8 @@ def stop_session_handler(session: UISessionState):
 def resume_session_handler(session: UISessionState):
     """Reanuda la escucha activa en el chat actual."""
     chat = session.active_chat
+    if chat is not None:
+        chat.reengagement_sent = False
     state = _safe_fsm_transition(session.fsm, "start_session")
     session.last_activity_ts = time.monotonic()
     detail = f"{chat.title}" if chat else ""
@@ -944,6 +1060,7 @@ def process_turn_handler(
             gr.update(interactive=True),
         )
 
+    chat.reengagement_sent = False
     _safe_fsm_transition(session.fsm, "on_speech_ended")
     tutor_response, tts_audio = _run_pipeline_turn(session, chat, audio_16k)
 
@@ -982,7 +1099,7 @@ def process_turn_handler(
     return (
         session,
         status_html,
-        tts_audio,
+        _to_int16_audio(tts_audio),
         _render_chat_window(chat),
         _render_error_cards(chat),
         gr.update(choices=session.chat_choices(), value=chat.chat_id),
@@ -1002,16 +1119,16 @@ def on_audio_playback_end(session: UISessionState):
 
 
 def check_silence_timeout(session: UISessionState):
-    """Comprueba el timeout de silencio en LISTENING y envía mensaje de reenganche al chat."""
+    """Envía UN único mensaje de reenganche tras el silencio y no vuelve a escribir hasta nuevo turno."""
     chat = session.active_chat
-    if chat is None or session.fsm.state != SystemState.LISTENING:
-        return session, gr.update(), gr.update()
+    if chat is None or session.fsm.state != SystemState.LISTENING or chat.reengagement_sent:
+        return _skip(), _skip(), _skip()
 
     timeout = LEVEL_PARAMS[chat.profile.level.value]["silence_timeout_sec"]
     if time.monotonic() - session.last_activity_ts < timeout:
-        return session, gr.update(), gr.update()
+        return _skip(), _skip(), _skip()
 
-    session.last_activity_ts = time.monotonic()
+    chat.reengagement_sent = True
     try:
         from src.core.prompts import get_reengagement_prompt
 
@@ -1033,19 +1150,36 @@ def check_silence_timeout(session: UISessionState):
     )
 
 
-def build_app() -> gr.Blocks:
-    """Construye la interfaz estilo WhatsApp con pantalla de inicio, carpetas y doble canal."""
-    theme = gr.themes.Soft(
+def _build_theme() -> Any:
+    return gr.themes.Soft(
         primary_hue="emerald",
         secondary_hue="slate",
         neutral_hue="slate",
         radius_size="lg",
     )
 
+
+def _launch_accepts_style() -> bool:
+    """True si esta versión de Gradio espera `theme`/`css` en launch() (Gradio 6+)."""
+    launch = getattr(getattr(gr, "Blocks", None), "launch", None)
+    if launch is None:
+        return False
+    try:
+        params = inspect.signature(launch).parameters
+    except (TypeError, ValueError):
+        return False
+    return "theme" in params and "css" in params
+
+
+def build_app() -> gr.Blocks:
+    """Construye la interfaz estilo WhatsApp con pantalla de inicio, carpetas y doble canal."""
+    blocks_style: dict[str, Any] = (
+        {} if _launch_accepts_style() else {"theme": _build_theme(), "css": CUSTOM_CSS}
+    )
+
     with gr.Blocks(
         title="YARNA — Tutor Conversacional estilo Chat",
-        theme=theme,
-        css=CUSTOM_CSS,
+        **blocks_style,
     ) as demo:
         session_state = gr.State(UISessionState)
 
@@ -1312,11 +1446,12 @@ def build_app() -> gr.Blocks:
             outputs=[session_state, status_banner, mic_input],
         )
 
-        silence_timer = gr.Timer(value=1.0)
+        silence_timer = gr.Timer(value=SILENCE_TIMER_INTERVAL_SEC)
         silence_timer.tick(
             fn=check_silence_timeout,
             inputs=[session_state],
             outputs=[session_state, status_banner, chat_window],
+            show_progress="hidden",
         )
 
     return demo
@@ -1324,8 +1459,12 @@ def build_app() -> gr.Blocks:
 
 def main() -> None:
     """Punto de entrada para lanzar la interfaz Gradio."""
+    warmup_shared_pipeline()
     app = build_app()
-    app.launch()
+    if _launch_accepts_style():
+        app.launch(theme=_build_theme(), css=CUSTOM_CSS)
+    else:
+        app.launch()
 
 
 if __name__ == "__main__":

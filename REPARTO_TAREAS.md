@@ -48,28 +48,28 @@ Tras las primeras pruebas reales end-to-end con micrófono, Ollama y Piper TTS, 
 ### Bloque 1 — Alex: Calidad STT, VAD para voces suaves y aceleración (`fix/audio-quality-speed`)
 * **Archivos asignados:** [`src/audio/vad.py`](src/audio/vad.py), [`src/audio/stt.py`](src/audio/stt.py), [`src/audio/tts.py`](src/audio/tts.py), [`tests/eval_wer.py`](tests/eval_wer.py)
 * **Checklist de tareas:**
-  * [ ] Blindar el fallback automático CUDA $\rightarrow$ CPU `INT8` en tiempo de inferencia cuando falte `cublas64_12.dll` en Windows, y añadir soporte opcional para cargar DLLs de `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` con `os.add_dll_directory`.
-  * [ ] Mejorar la precisión de reconocimiento en inglés L2 (acento español): evaluar `small.en` frente a `base.en`, probar `beam_size=2/3` y añadir un `initial_prompt` conversacional breve en `FasterWhisperSTT.transcribe()`.
-  * [ ] Ajustar `VoiceActivityDetector.extract_speech_segment()` para no cortar inicios/finales en voces suaves: normalizar ganancia previa antes de Silero VAD, ajustar `speech_threshold` (`0.35–0.40`) y ampliar `padding_sec` (`0.35–0.40 s`).
-  * [ ] Exponer un método `warmup()` en `FasterWhisperSTT` y `PiperTTSEngine` para precargar modelos al arrancar la aplicación y eliminar la demora del primer turno.
-  * [ ] Comparar `tiny.en`, `base.en` y `small.en` en `tests/eval_wer.py` documentando el compromiso WER vs. latencia.
+  * [x] Blindar el fallback automático CUDA $\rightarrow$ CPU `INT8` en tiempo de inferencia cuando falte `cublas64_12.dll` en Windows, y añadir soporte opcional para cargar DLLs de `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` con `os.add_dll_directory`.
+  * [x] Mejorar la precisión de reconocimiento en inglés L2 (acento español): configurar `beam_size=2` y añadir `initial_prompt` conversacional en `FasterWhisperSTT.transcribe()`.
+  * [x] Ajustar `VoiceActivityDetector.extract_speech_segment()` para no cortar inicios/finales en voces suaves: pre-normalizar ganancia antes de Silero VAD, ajustar `speech_threshold` (`0.35`) y ampliar `padding_sec` (`0.35 s`).
+  * [x] Exponer un método `warmup()` en `VoiceActivityDetector`, `FasterWhisperSTT` y `PiperTTSEngine` para precargar modelos al arrancar la aplicación y eliminar la demora del primer turno.
+  * [ ] Comparar `tiny.en`, `base.en` y `small.en` en `tests/eval_wer.py` sobre L2-ARCTIC documentando el compromiso WER vs. latencia.
 
 ### Bloque 2 — Antonio: Optimización de Latencia LLM y Prompt Compacto (`fix/llm-latency-optimization`)
 * **Archivos asignados:** [`src/core/orchestrator.py`](src/core/orchestrator.py), [`src/core/prompts.py`](src/core/prompts.py)
 * **Checklist de tareas:**
-  * [ ] Optimizar la llamada a Ollama en `CognitiveOrchestrator._call_llm()`: pasar `options={"num_ctx": 1024, "num_predict": 140, "temperature": 0.3}` y `keep_alive="15m"` para que todas las capas (29/29) de `llama3.2` quepan en GPU (4 GB VRAM) sin descargar capas a CPU.
-  * [ ] Compactar `build_system_prompt()` en `src/core/prompts.py` de ~536 tokens a **~180–220 tokens** (en inglés directo para mejorar el *recast* implícito y evitar explicaciones erróneas, manteniendo `explanation` en español y evitando duplicar el esquema JSON cuando ya se pasa `format=TutorResponse.model_json_schema()`).
-  * [ ] Añadir un método `warmup()` en `CognitiveOrchestrator` para precargar el modelo y compilar la gramática JSON antes del primer turno del usuario.
-  * [ ] Evaluar modelos locales aún más rápidos (`llama3.2:1b` / `qwen2.5:1.5b`) y verificar su calidad de *recast* buscando cumplir $p95 < 1.8\text{ s}$.
+  * [x] Optimizar la llamada a Ollama en `CognitiveOrchestrator._call_llm()`: pasar `options={"num_ctx": 1024, "num_predict": 140, "temperature": 0.3}` y `keep_alive="15m"` para que todas las capas (29/29) de `llama3.2` quepan en GPU (4 GB VRAM) sin descargar capas a CPU.
+  * [x] Compactar `build_system_prompt()` en `src/core/prompts.py` (~170–210 tokens en inglés directo, manteniendo `explanation` en español y evitando duplicar el esquema JSON) y limpiar falsos errores visuales cuando `correction` coincide con `transcript`.
+  * [x] Añadir `warmup()` y `load_history()` en `CognitiveOrchestrator` para precargar el modelo/gramática JSON y restaurar contexto al cambiar de chat.
+  * [ ] Evaluar modelos locales aún más rápidos (`llama3.2:1b` / `qwen2.5:1.5b`) si fuera necesario reducir aún más la latencia para cumplir $p95 < 1.8\text{ s}$.
 
 ### Bloque 3 — Carlota: Anti-parpadeo, Anti-spam del Tutor, Audio 16 kHz y Warmup UI (`fix/ui-flicker-and-ux`)
 * **Archivos asignados:** [`src/ui/app.py`](src/ui/app.py), [`tests/eval_latency.py`](tests/eval_latency.py)
 * **Checklist de tareas:**
-  * [ ] **Eliminar el parpadeo del chat:** añadir `show_progress="hidden"` a `silence_timer.tick(...)`, espaciar el `gr.Timer` a `2.0–3.0 s` y devolver `gr.skip()` (en lugar de `gr.update()`) en `check_silence_timeout()` cuando aún no toca actuar.
-  * [ ] **Evitar spam del tutor si no habla nadie:** añadir una bandera `reengagement_sent: bool` por chat/sesión para que `check_silence_timeout()` envíe **un único mensaje de reenganche** al superarse `silence_timeout_sec` y **pare** (sin volver a enviar más mensajes ni llenar el chat), reiniciando la bandera únicamente cuando el usuario envíe un nuevo turno en `process_turn_handler()` o reanude/inicie chat.
-  * [ ] **Corregir degradación de audio al re-muestrear:** sustituir la interpolación lineal `np.interp` en `_ensure_audio_16k_mono()` por `scipy.signal.resample_poly` (con `math.gcd`) para eliminar aliasing al pasar de `48 kHz` del navegador a `16 kHz`.
-  * [ ] **Eliminar los ~14 s del primer turno y limpiar historial entre chats:** compartir una única instancia pre-calentada (`warmup`) de `VAD / STT / Orchestrator / TTS` al arrancar `app.py` (en lugar de instanciarlos en `None` por sesión), llamar a `orchestrator.reset_history()` en `start_new_chat_from_setup()` y `switch_chat_handler()`, devolver audio TTS en `int16` a `gr.Audio` y mover `theme`/`css` a `demo.launch(...)` (eliminando avisos de deprecación).
-  * [ ] Actualizar `tests/eval_latency.py` con calentamiento previo + 20 turnos en caliente para validar el cumplimiento de $p95 < 1.8\text{ s}$.
+  * [x] **Eliminar el parpadeo del chat:** añadir `show_progress="hidden"` a `silence_timer.tick(...)`, espaciar el `gr.Timer` a `2.5 s` y devolver `_skip()` (`gr.skip()`) en `check_silence_timeout()` cuando aún no toca actuar.
+  * [x] **Evitar spam del tutor si no habla nadie:** añadir bandera `reengagement_sent: bool` por chat para que `check_silence_timeout()` envíe **un único mensaje de reenganche** tras `silence_timeout_sec` y pare hasta que el usuario responda o reanude/inicie chat.
+  * [x] **Corregir degradación de audio al re-muestrear:** sustituir la interpolación lineal `np.interp` en `_ensure_audio_16k_mono()` por `scipy.signal.resample_poly` (con `math.gcd`) para eliminar aliasing al pasar de `48 kHz` del navegador a `16 kHz`.
+  * [x] **Eliminar carga en frío y sincronizar historial entre chats:** compartir una única instancia pre-calentada (`warmup_shared_pipeline`) de `VAD / STT / Orchestrator / TTS` al arrancar `app.py`, sincronizar historial con `_sync_orchestrator_history()` al cambiar de chat, devolver audio TTS en `int16` a `gr.Audio`, mostrar latencia por turno y adaptar `theme`/`css` para Gradio 5/6+.
+  * [x] Actualizar `tests/eval_latency.py` con calentamiento previo (`warmup_turns=2`), voz real sintetizada si hay ONNX y detección de fallbacks.
 
 ---
 

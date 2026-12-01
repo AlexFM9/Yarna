@@ -223,7 +223,7 @@ class VoiceActivityDetector:
     def __init__(
         self,
         sample_rate: int = SAMPLE_RATE,
-        speech_threshold: float = 0.5,
+        speech_threshold: float = 0.35,
         alpha: float = 2.0,
         pre_roll_sec: float = 0.5,
         use_silero: bool = True,
@@ -427,11 +427,17 @@ class VoiceActivityDetector:
             return None
         return self._finalize_utterance()
 
+    def warmup(self) -> None:
+        """Pre-calienta el modelo Silero VAD ejecutando una ventana de silencio."""
+        silent_window = np.zeros(self.window_samples, dtype=np.float32)
+        _ = self._is_window_speech(silent_window)
+        self._reset_silero_states()
+
     def extract_speech_segment(
         self,
         audio: np.ndarray,
         level: str = "A2",
-        padding_sec: float = 0.25,
+        padding_sec: float = 0.35,
     ) -> np.ndarray:
         """Modo bloque completo: recorta silencios inicial y final de una grabación ya cerrada.
 
@@ -448,6 +454,16 @@ class VoiceActivityDetector:
         signal = _to_mono_float32(audio)
         if signal.size == 0:
             return signal
+
+        # Centrado DC y pre-normalización suave a 0.85 para micrófonos con baja ganancia en Windows.
+        centered = signal - np.float32(np.mean(signal, dtype=np.float64))
+        peak = float(np.max(np.abs(centered)))
+        if peak >= 5e-4:
+            signal = np.clip(centered * np.float32(0.85 / peak), -1.0, 1.0).astype(
+                np.float32, copy=False
+            )
+        else:
+            signal = centered.astype(np.float32, copy=False)
 
         self._reset_silero_states()
         speech_indices: list[int] = []

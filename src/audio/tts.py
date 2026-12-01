@@ -256,6 +256,11 @@ class PiperTTSEngine:
         )
         return SAMPLE_RATE, normalize_pcm(tone.astype(np.float32), peak_normalize=True)
 
+    def warmup(self) -> None:
+        """Pre-carga la voz ONNX de Piper y ejecuta una síntesis corta para calentar ONNX Runtime."""
+        self._ensure_voice_loaded()
+        _ = self.synthesize("Hi.", rate=1.0)
+
     def synthesize(self, text: str, rate: float = 1.0) -> tuple[int, np.ndarray]:
         """Sintetiza texto oral en inglés devolviendo `(sample_rate, audio_pcm)` a 16 kHz.
 

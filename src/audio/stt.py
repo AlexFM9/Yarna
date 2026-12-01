@@ -23,6 +23,9 @@ from __future__ import annotations
 import logging
 import math
 import os
+from pathlib import Path
+import site
+import sys
 from typing import Any
 
 import numpy as np
@@ -35,6 +38,30 @@ logger = logging.getLogger(__name__)
 
 # Tamaños de Whisper oficiales que disponen de variante específica solo en inglés (`.en`).
 _ENGLISH_ONLY_SIZES: frozenset[str] = frozenset({"tiny", "base", "small", "medium"})
+_DEFAULT_INITIAL_PROMPT = "Natural English conversation between a learner and a tutor."
+_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _register_nvidia_dll_dirs() -> None:
+    """Registra carpetas binarias de ruedas `nvidia-*` en Windows para CUDA sin Toolkit."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory") or _DLL_DIR_HANDLES:
+        return
+
+    search_roots: list[Path] = []
+    for base in (*site.getsitepackages(), site.getusersitepackages(), *sys.path):
+        if base:
+            p = Path(base)
+            if p.is_dir() and p not in search_roots:
+                search_roots.append(p)
+
+    for root in search_roots:
+        for rel in ("nvidia/cublas/bin", "nvidia/cudnn/bin"):
+            candidate = root / rel
+            if candidate.is_dir():
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(candidate)))
+                except OSError:
+                    pass
 
 
 def resolve_whisper_model_name(model_size: str, prefer_english_model: bool = True) -> str:
@@ -66,6 +93,7 @@ def detect_cuda_available() -> bool:
     Returns:
         `True` si hay al menos una GPU CUDA utilizable; `False` en caso contrario.
     """
+    _register_nvidia_dll_dirs()
     try:
         import ctranslate2
 
@@ -97,6 +125,8 @@ class FasterWhisperSTT:
         compute_type: str | None = None,
         prefer_english_model: bool = True,
         download_root: str | None = None,
+        beam_size: int = 2,
+        default_initial_prompt: str | None = _DEFAULT_INITIAL_PROMPT,
     ) -> None:
         """Configura los parámetros del motor `faster-whisper`.
 
@@ -108,7 +138,10 @@ class FasterWhisperSTT:
             compute_type: Tipo numérico en CTranslate2 (`"float16"`, `"int8"`, etc.).
             prefer_english_model: Añade `.en` automáticamente a los tamaños estándar.
             download_root: Carpeta donde almacenar en caché los pesos descargados.
+            beam_size: Ancho de haz para decodificación (2 equilibra precisión L2 y velocidad).
+            default_initial_prompt: Contexto inicial en inglés para estabilizar el léxico.
         """
+        _register_nvidia_dll_dirs()
         self._explicit_settings = settings is not None
         self.settings = settings or Settings()
 
@@ -117,6 +150,8 @@ class FasterWhisperSTT:
             raw_size, prefer_english_model=prefer_english_model
         )
         self.download_root = download_root or os.getenv("WHISPER_MODEL_DIR", "models/whisper")
+        self.beam_size = max(1, int(beam_size))
+        self.default_initial_prompt = default_initial_prompt
         self.device, self.compute_type = self._resolve_device_and_compute_type(
             device=device,
             compute_type=compute_type,
@@ -217,11 +252,18 @@ class FasterWhisperSTT:
         resampled = resample_poly(audio.astype(np.float64), up, down)
         return np.clip(resampled, -1.0, 1.0).astype(np.float32)
 
+    def warmup(self) -> None:
+        """Pre-carga WhisperModel y ejecuta 0.5 s de silencio para calentar CTranslate2."""
+        self._ensure_model_loaded()
+        silent = np.zeros(SAMPLE_RATE // 2, dtype=np.float32)
+        self._decode_with_cuda_fallback(silent, "en", initial_prompt=self.default_initial_prompt)
+
     def transcribe(
         self,
         audio: np.ndarray,
         sample_rate: int = SAMPLE_RATE,
         language: str = "en",
+        initial_prompt: str | None = None,
     ) -> dict[str, Any]:
         """Transcribe un fragmento de audio PCM devolviendo texto, timestamps y confianza.
 
@@ -258,7 +300,14 @@ class FasterWhisperSTT:
 
         # En modelos `.en` fijamos siempre "en" para ahorrar cualquier comprobación de idioma.
         effective_lang = "en" if self.model_name.endswith(".en") else language
-        raw_segments = self._decode_with_cuda_fallback(pcm, effective_lang)
+        effective_prompt = (
+            self.default_initial_prompt if initial_prompt is None else initial_prompt
+        )
+        raw_segments = self._decode_with_cuda_fallback(
+            pcm,
+            effective_lang,
+            initial_prompt=effective_prompt,
+        )
 
         segments: list[dict[str, Any]] = []
         weighted_conf_sum = 0.0
@@ -307,18 +356,24 @@ class FasterWhisperSTT:
         }
 
     def _decode_with_cuda_fallback(
-        self, pcm: np.ndarray, effective_lang: str
+        self,
+        pcm: np.ndarray,
+        effective_lang: str,
+        initial_prompt: str | None = None,
     ) -> list[Any]:
         """Ejecuta `transcribe()` y materializa el generador con fallback a CPU si falta una DLL CUDA."""
+        transcribe_kwargs: dict[str, Any] = {
+            "language": effective_lang,
+            "beam_size": self.beam_size,
+            "best_of": self.beam_size,
+            "vad_filter": False,  # El filtrado VAD ya lo realizó `VoiceActivityDetector`.
+            "condition_on_previous_text": False,  # Evita bucles repetitivos en frases cortas L2.
+        }
+        if initial_prompt:
+            transcribe_kwargs["initial_prompt"] = initial_prompt
+
         try:
-            segments_iter, _ = self._model.transcribe(
-                pcm,
-                language=effective_lang,
-                beam_size=1,
-                best_of=1,
-                vad_filter=False,  # El filtrado VAD ya lo realizó `VoiceActivityDetector`.
-                condition_on_previous_text=False,  # Evita bucles repetitivos en frases cortas L2.
-            )
+            segments_iter, _ = self._model.transcribe(pcm, **transcribe_kwargs)
             return list(segments_iter)
         except RuntimeError as exc:
             if self.device != "cuda":
@@ -331,12 +386,5 @@ class FasterWhisperSTT:
             self.compute_type = "int8"
             self._model = None
             self._ensure_model_loaded()
-            segments_iter, _ = self._model.transcribe(
-                pcm,
-                language=effective_lang,
-                beam_size=1,
-                best_of=1,
-                vad_filter=False,
-                condition_on_previous_text=False,
-            )
+            segments_iter, _ = self._model.transcribe(pcm, **transcribe_kwargs)
             return list(segments_iter)

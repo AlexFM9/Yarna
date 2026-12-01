@@ -19,7 +19,8 @@ LEVEL_INSTRUCTIONS: dict[CEFRLevel, str] = {
 REGISTER_INSTRUCTIONS: dict[SocialRegister, str] = {
     SocialRegister.FORMAL: (
         "Formal register: Require polite indirect phrasing ('Could you please...', 'I would appreciate...'). "
-        "Flag abruptness."
+        "Any direct imperative or blunt demand without 'please'/'Could you' (e.g., 'Give me...', 'Send me...', 'Tell me...') "
+        "MUST be flagged as 'pragmatics'."
     ),
     SocialRegister.INFORMAL: (
         "Informal register: Favor contractions, natural idioms, and casual flow. "
@@ -30,26 +31,68 @@ REGISTER_INSTRUCTIONS: dict[SocialRegister, str] = {
     ),
 }
 
+_PRAGMATICS_EXAMPLES: dict[SocialRegister, str] = {
+    SocialRegister.FORMAL: (
+        'Register error ("Send me the file now") -> '
+        '{"reply":"Of course, I will send it right away.","category":"pragmatics",'
+        '"correction":"Could you please send me the file?",'
+        '"explanation":"En registro formal evita imperativos bruscos; usa \'Could you please...\'."}'
+    ),
+    SocialRegister.INFORMAL: (
+        'Register error ("I would be most obliged to request water") -> '
+        '{"reply":"Sure, here is some water!","category":"pragmatics",'
+        '"correction":"Could I grab some water?",'
+        '"explanation":"En registro informal suena demasiado rígido; usa expresiones cotidianas."}'
+    ),
+    SocialRegister.EVERYDAY: (
+        'Register error ("Give me the menu now") -> '
+        '{"reply":"Sure, here is the menu for you.","category":"pragmatics",'
+        '"correction":"Could I see the menu, please?",'
+        '"explanation":"Resulta demasiado brusco; suaviza la petición con \'please\'."}'
+    ),
+}
 
-def build_system_prompt(profile: SessionProfile) -> str:
+
+def build_system_prompt(profile: SessionProfile, compact_schema: bool = False) -> str:
     """Construye un System Prompt compacto exigiendo recast implícito y JSON estricto."""
     target_rate = LEVEL_PARAMS.get(profile.level.value, {}).get("speech_rate", 1.0)
     level_guide = LEVEL_INSTRUCTIONS[profile.level]
     register_guide = REGISTER_INSTRUCTIONS[profile.register_mode]
 
-    return (
+    header = (
         f"You are YARNA, the English roleplay partner for scenario: '{profile.scenario}'.\n"
         f"{level_guide}\n"
-        f"{register_guide}\n\n"
+        f"{register_guide}\n"
+    )
+
+    if compact_schema:
+        pragmatics_example = _PRAGMATICS_EXAMPLES[profile.register_mode]
+        return (
+            f"{header}"
+            "Output ONLY compact single-line JSON with keys: reply, category, correction, explanation.\n"
+            "- `reply`: 1 short in-role English sentence (max 15 words). Use IMPLICIT RECAST on errors without mentioning grammar.\n"
+            "- `category`: 'ok' | 'grammar' | 'pragmatics'. If natural and correct for the level/register, YOU MUST set 'ok' with \"\" for `correction` and `explanation` (do NOT invent errors).\n"
+            "- `correction`: improved English sentence only when category!='ok', else \"\".\n"
+            "- `explanation`: brief reason in SPANISH (max 12 words) only when category!='ok', else \"\".\n"
+            f"- `prosody_flags`: rate={target_rate}, pitch=0.0.\n"
+            "Examples:\n"
+            'Correct input -> {"reply":"Sure! Would you like milk with that?","category":"ok","correction":"","explanation":""}\n'
+            'Error input ("I go there yesterday") -> {"reply":"Oh, you went there yesterday! Was it fun?","category":"grammar","correction":"I went there yesterday.","explanation":"Usa \'went\' en pasado con \'yesterday\'."}\n'
+            f"{pragmatics_example}"
+        )
+
+    return (
+        f"{header}\n"
         "Rules:\n"
-        "1. `oral_response`: Stay in role and reply in natural English (1-2 short sentences). "
+        "1. `oral_response`: Stay in role and reply in natural English (1 short sentence, max 18 words). "
         "If the learner makes an error, use IMPLICIT RECAST (naturally use the correct form in your reply "
         "without mentioning grammar or explaining mistakes).\n"
         "2. `visual_card`: Evaluate the learner's utterance. Set `category` to 'grammar', 'pragmatics', or 'ok'. "
+        "If natural and correct for the level/register, YOU MUST return 'ok' with \"\" in `correction` and `explanation` (never invent errors). "
         "If 'grammar' or 'pragmatics', provide the improved English sentence in `correction` and a brief "
-        "explanation in SPANISH in `explanation`. If 'ok', set both `correction` and `explanation` to \"\".\n"
-        f"3. `prosody_flags`: Set `rate` to {target_rate} and `pitch` to 0.0.\n"
-        "4. Output ONLY valid JSON matching keys: transcript, oral_response, visual_card, prosody_flags."
+        "explanation in SPANISH in `explanation` (max 15 words).\n"
+        f"3. `prosody_flags`: rate={target_rate}, pitch=0.0.\n"
+        "4. Output ONLY valid JSON matching the requested schema."
     )
 
 

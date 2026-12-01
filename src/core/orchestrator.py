@@ -9,7 +9,7 @@ import os
 import re
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from src.config import LEVEL_PARAMS, Settings
 from src.core.prompts import build_system_prompt
@@ -25,6 +25,18 @@ logger = logging.getLogger(__name__)
 
 CONTINGENCY_ORAL_RESPONSE = "Sorry, I didn't quite catch that, could you say it again?"
 SUPPORTED_PROVIDERS = {"ollama", "openai", "gemini", "mock"}
+
+
+class _OllamaCompactOutput(BaseModel):
+    """Esquema plano para Ollama: minimiza tokens GBNF y evita bucles de indentación."""
+
+    reply: str = Field(..., min_length=1)
+    category: CorrectionCategory
+    correction: str = ""
+    explanation: str = ""
+
+
+_OLLAMA_RESPONSE_SCHEMA: dict[str, Any] = _OllamaCompactOutput.model_json_schema()
 
 
 class CognitiveOrchestrator:
@@ -93,9 +105,14 @@ class CognitiveOrchestrator:
                 self._get_client().chat(
                     model=self.settings.ollama_model,
                     messages=messages,
-                    format=TutorResponse.model_json_schema(),
+                    format=_OLLAMA_RESPONSE_SCHEMA,
                     keep_alive="15m",
-                    options={"num_ctx": 1024, "num_predict": 60, "temperature": 0.2},
+                    options={
+                        "num_ctx": 1024,
+                        "num_predict": 32,
+                        "temperature": 0.25,
+                        "repeat_penalty": 1.15,
+                    },
                 )
             except Exception as exc:
                 logger.warning("Warmup de Ollama omitido: %s", exc)
@@ -125,7 +142,12 @@ class CognitiveOrchestrator:
     ) -> list[dict[str, str]]:
         """Construye la lista de mensajes con el System Prompt y la ventana deslizante."""
         return [
-            {"role": "system", "content": build_system_prompt(profile)},
+            {
+                "role": "system",
+                "content": build_system_prompt(
+                    profile, compact_schema=(self._provider == "ollama")
+                ),
+            },
             *list(self._history),
             {"role": "user", "content": transcript},
         ]
@@ -138,12 +160,13 @@ class CognitiveOrchestrator:
             res = self._get_client().chat(
                 model=self.settings.ollama_model,
                 messages=messages,
-                format=TutorResponse.model_json_schema(),
+                format=_OLLAMA_RESPONSE_SCHEMA,
                 keep_alive="15m",
                 options={
                     "num_ctx": 1024,
                     "num_predict": 140,
-                    "temperature": 0.3,
+                    "temperature": 0.25,
+                    "repeat_penalty": 1.15,
                 },
             )
             return res["message"]["content"]
@@ -192,7 +215,7 @@ class CognitiveOrchestrator:
 
     @staticmethod
     def _clean_json(raw_output: str) -> str:
-        """Elimina posibles bloques Markdown (```json ... ```) alrededor del JSON."""
+        """Elimina bloques Markdown o texto envolvente alrededor del objeto JSON."""
         text = raw_output.strip()
         if text.startswith("```"):
             lines = text.splitlines()
@@ -201,6 +224,11 @@ class CognitiveOrchestrator:
             if lines and lines[-1].strip() == "```":
                 lines = lines[:-1]
             text = "\n".join(lines).strip()
+        if not text.startswith("{"):
+            start = text.find("{")
+            end = text.rfind("}")
+            if 0 <= start < end:
+                text = text[start : end + 1].strip()
         return text
 
     @staticmethod
@@ -221,17 +249,30 @@ class CognitiveOrchestrator:
         if not isinstance(data, dict):
             raise ValueError("El JSON devuelto no es un objeto.")
 
-        oral = data.get("oral_response")
+        oral = data.get("oral_response") or data.get("reply")
         if not isinstance(oral, str) or not oral.strip():
             raise ValueError("oral_response ausente o vacío.")
 
         try:
-            visual_card = VisualCard.model_validate(data.get("visual_card") or {})
+            if isinstance(data.get("visual_card"), dict):
+                visual_card = VisualCard.model_validate(data["visual_card"])
+            elif "category" in data:
+                visual_card = VisualCard.model_validate(
+                    {
+                        "category": data.get("category") or CorrectionCategory.OK.value,
+                        "correction": data.get("correction") or "",
+                        "explanation": data.get("explanation") or "",
+                    }
+                )
+            else:
+                visual_card = VisualCard()
         except ValidationError:
             visual_card = VisualCard()
 
-        # Evita falsos errores visuales si el LLM marcó error con la misma frase o dijo 'ok'.
+        # Evita falsos errores visuales si el LLM marcó error con la misma frase, sin contenido o dijo 'ok'.
         if visual_card.category == CorrectionCategory.OK:
+            visual_card = VisualCard()
+        elif not visual_card.correction.strip() and not visual_card.explanation.strip():
             visual_card = VisualCard()
         elif visual_card.correction.strip() and (
             self._normalize_for_compare(visual_card.correction)

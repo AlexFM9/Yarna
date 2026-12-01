@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import difflib
 import html
 import inspect
@@ -522,7 +523,7 @@ def _render_chat_window(chat: ChatThread | None) -> str:
             "<div style='margin:auto; text-align:center; color:var(--wa-text-muted); max-width:360px;'>"
             f"<b>📁 {html.escape(chat.folder)} · {html.escape(chat.title)}</b><br/>"
             f"<small>Nivel {html.escape(chat.level_label)} · Registro {html.escape(chat.profile.register_mode.value)}</small><br/><br/>"
-            "El micrófono ya está listo. Graba tu primera intervención y pulsa <b>Enviar ➤</b>."
+            "El micrófono ya está listo. Pulsa <b>Grabar</b> para hablar y vuelve a pulsar <b>Detener</b> para enviar automáticamente."
             "</div></div>"
         )
 
@@ -732,11 +733,11 @@ def _build_shared_pipeline() -> _SharedPipeline:
 
 
 def warmup_shared_pipeline() -> None:
-    """Pre-calienta VAD / STT / Orchestrator / TTS al arrancar (usa warmup() de cada capa si existe)."""
+    """Pre-calienta Orchestrator (primero para reservar VRAM GPU), VAD, STT y TTS al arrancar."""
     shared = _build_shared_pipeline()
     if shared.warmed:
         return
-    for name in ("vad", "stt", "orchestrator", "tts"):
+    for name in ("orchestrator", "vad", "stt", "tts"):
         component = getattr(shared, name)
         warmup_fn = getattr(component, "warmup", None)
         if callable(warmup_fn):
@@ -929,15 +930,47 @@ def _run_pipeline_turn(
         if not re.sub(r"[^\w]", "", user_text):
             user_text = ""
 
-        tutor_resp: TutorResponse = session.orchestrator.process_turn(
-            user_text,
-            chat.profile,
-        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as tts_pool:
+            tts_future: concurrent.futures.Future[Any] | None = None
+            tts_started_text: str | None = None
+            tts_started_rate: float | None = None
 
-        tts_result = session.tts.synthesize(
-            tutor_resp.oral_response,
-            tutor_resp.prosody_flags.rate,
-        )
+            def _start_tts_early(oral_text: str, rate: float) -> None:
+                nonlocal tts_future, tts_started_text, tts_started_rate
+                clean_oral = oral_text.strip()
+                if tts_future is None and clean_oral:
+                    tts_started_text = clean_oral
+                    tts_started_rate = rate
+                    tts_future = tts_pool.submit(session.tts.synthesize, clean_oral, rate)
+
+            try:
+                tutor_resp = session.orchestrator.process_turn(
+                    user_text,
+                    chat.profile,
+                    on_oral_ready=_start_tts_early,
+                )
+            except TypeError:
+                tutor_resp = session.orchestrator.process_turn(
+                    user_text,
+                    chat.profile,
+                )
+
+            if (
+                tts_future is not None
+                and tts_started_text == tutor_resp.oral_response
+                and tts_started_rate == tutor_resp.prosody_flags.rate
+            ):
+                tts_result = tts_future.result()
+            else:
+                if tts_future is not None:
+                    try:
+                        tts_future.result()
+                    except Exception:
+                        pass
+                tts_result = session.tts.synthesize(
+                    tutor_resp.oral_response,
+                    tutor_resp.prosody_flags.rate,
+                )
         if isinstance(tts_result, tuple) and len(tts_result) == 2:
             tts_sr, tts_pcm = int(tts_result[0]), tts_result[1]
         else:
@@ -1123,7 +1156,7 @@ def resume_session_handler(session: UISessionState):
     return (
         session,
         _render_status_badge(state, detail),
-        gr.update(interactive=True),
+        gr.update(value=None, interactive=True),
         gr.update(interactive=True),
     )
 
@@ -1255,11 +1288,27 @@ def _mark_processing_ui(
     )
 
 
+def _on_recording_start(session: UISessionState):
+    """Pausa el timer de silencio mientras el alumno está grabando su turno."""
+    if session.active_chat is None or _is_locked(session.fsm):
+        return _skip(), _skip()
+    session.last_activity_ts = time.monotonic()
+    return (
+        _render_status_badge(SystemState.LISTENING, "🔴 Grabando... pulsa Detener para enviar"),
+        _timer_update(active=False),
+    )
+
+
 def _sync_send_btn_state(session: UISessionState):
     """Sincroniza el botón Enviar con el estado actual de la StateMachine."""
     return gr.update(
         interactive=not _is_locked(session.fsm) and session.fsm.state != SystemState.IDLE
     )
+
+
+def _sync_post_turn_ui(session: UISessionState):
+    """Sincroniza botón y timer tras el turno en un único round-trip de Gradio."""
+    return _sync_send_btn_state(session), _sync_silence_timer(session)
 
 
 def on_audio_playback_end(session: UISessionState):
@@ -1476,13 +1525,17 @@ def build_app() -> gr.Blocks:
                 mic_input = gr.Audio(
                     sources=["microphone", "upload"],
                     type="numpy",
-                    label="🎙️ Mensaje de voz (16 kHz)",
+                    label="🎙️ Pulsa Grabar para hablar y Detener para enviar",
+                    editable=False,
+                    show_download_button=False,
+                    show_share_button=False,
                     interactive=True,
                 )
                 send_btn = gr.Button(
                     "Enviar ➤",
                     variant="primary",
                     size="md",
+                    visible=False,
                     interactive=True,
                 )
 
@@ -1510,7 +1563,10 @@ def build_app() -> gr.Blocks:
             outputs=[scenario_input],
         )
 
-        silence_timer = gr.Timer(value=10.35, active=False)
+        silence_timer = gr.Timer(
+            value=LEVEL_PARAMS["A2"]["silence_timeout_sec"] + 0.35,
+            active=False,
+        )
 
         start_chat_btn.click(
             fn=start_new_chat_from_setup,
@@ -1617,48 +1673,49 @@ def build_app() -> gr.Blocks:
             show_progress="hidden",
         )
 
-        send_btn.click(
-            fn=_mark_processing_ui,
-            inputs=[mic_input, session_state],
-            outputs=[status_banner, send_btn, silence_timer],
-            show_progress="hidden",
-        ).then(
-            fn=process_turn_handler,
-            inputs=[mic_input, session_state],
-            outputs=[
-                session_state,
-                status_banner,
-                tts_output,
-                chat_window,
-                error_cards_panel,
-                chat_list,
-                mic_input,
-            ],
-        ).then(
-            fn=_sync_send_btn_state,
+        def _wire_auto_turn(trigger: Any) -> None:
+            trigger(
+                fn=_mark_processing_ui,
+                inputs=[mic_input, session_state],
+                outputs=[status_banner, send_btn, silence_timer],
+                show_progress="hidden",
+            ).then(
+                fn=process_turn_handler,
+                inputs=[mic_input, session_state],
+                outputs=[
+                    session_state,
+                    status_banner,
+                    tts_output,
+                    chat_window,
+                    error_cards_panel,
+                    chat_list,
+                    mic_input,
+                ],
+            ).then(
+                fn=_sync_post_turn_ui,
+                inputs=[session_state],
+                outputs=[send_btn, silence_timer],
+                show_progress="hidden",
+            )
+
+        mic_input.start_recording(
+            fn=_on_recording_start,
             inputs=[session_state],
-            outputs=[send_btn],
-            show_progress="hidden",
-        ).then(
-            fn=_sync_silence_timer,
-            inputs=[session_state],
-            outputs=[silence_timer],
+            outputs=[status_banner, silence_timer],
             show_progress="hidden",
         )
+        _wire_auto_turn(mic_input.stop_recording)
+        _wire_auto_turn(mic_input.upload)
+        _wire_auto_turn(send_btn.click)
 
         tts_output.stop(
             fn=on_audio_playback_end,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input],
         ).then(
-            fn=_sync_send_btn_state,
+            fn=_sync_post_turn_ui,
             inputs=[session_state],
-            outputs=[send_btn],
-            show_progress="hidden",
-        ).then(
-            fn=_sync_silence_timer,
-            inputs=[session_state],
-            outputs=[silence_timer],
+            outputs=[send_btn, silence_timer],
             show_progress="hidden",
         )
 

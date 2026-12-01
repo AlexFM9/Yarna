@@ -211,12 +211,12 @@ def run_latency_profile(
         tts_fn, audio_duration_sec
     )
 
-    # Calentamiento previo: turnos completos NO incluidos en las métricas.
+    # Calentamiento previo: Ollama primero para reservar VRAM completa antes de cargar STT CUDA.
     warmup_start = time.perf_counter()
     for _ in range(max(0, warmup_turns)):
+        warm_resp = llm_fn(DEFAULT_UTTERANCE_TEXT, profile)
         _ = vad_fn(sample_audio)
-        warm_text = stt_fn(sample_audio)
-        warm_resp = llm_fn(warm_text, profile)
+        _ = stt_fn(sample_audio)
         _ = tts_fn(warm_resp.oral_response, warm_resp.prosody_flags.rate)
     warmup_sec = time.perf_counter() - warmup_start
 

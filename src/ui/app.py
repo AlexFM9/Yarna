@@ -7,6 +7,7 @@ import html
 import inspect
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -151,8 +152,13 @@ CUSTOM_CSS = """
     overflow-y: auto;
     overflow-x: hidden;
     display: flex;
+    flex-direction: column-reverse;
+}
+.wa-chat-messages {
+    display: flex;
     flex-direction: column;
     gap: 10px;
+    width: 100%;
 }
 
 .wa-msg-row {
@@ -503,7 +509,7 @@ def _render_chat_window(chat: ChatThread | None) -> str:
             "</div></div>"
         )
 
-    bubbles_html: list[str] = ["<div class='wa-chat-window'>"]
+    bubbles_html: list[str] = ["<div class='wa-chat-window'><div class='wa-chat-messages'>"]
     for msg in chat.messages:
         if msg.sender == "user":
             body_html = _highlight_user_mistakes(msg.text, msg.card)
@@ -541,7 +547,7 @@ def _render_chat_window(chat: ChatThread | None) -> str:
                 f"</div></div>"
             )
 
-    bubbles_html.append("</div>")
+    bubbles_html.append("</div></div>")
     return "".join(bubbles_html)
 
 
@@ -834,6 +840,23 @@ def _is_locked(fsm: StateMachine) -> bool:
         return fsm.state in (SystemState.PROCESSING, SystemState.SPEAKING)
 
 
+_STT_SCENARIO_PROMPTS: dict[str, str] = {
+    "Entrevista de trabajo": "Job interview conversation in English.",
+    "Pedir en una cafetería": "Ordering food and drinks at a coffee shop in English.",
+    "Charla cotidiana": "Casual everyday conversation in English.",
+}
+
+
+def _build_stt_initial_prompt(scenario: str) -> str:
+    """Genera un prompt inicial en inglés puro para no sesgar a Whisper con texto en español."""
+    cleaned = scenario.strip()
+    if cleaned in _STT_SCENARIO_PROMPTS:
+        return _STT_SCENARIO_PROMPTS[cleaned]
+    if cleaned and cleaned.isascii():
+        return f"English conversation about: {cleaned}."
+    return "Natural English conversation between a learner and a tutor."
+
+
 def _run_pipeline_turn(
     session: UISessionState,
     chat: ChatThread,
@@ -876,7 +899,7 @@ def _run_pipeline_turn(
             if trimmed_audio is not None and len(trimmed_audio) > 0
             else audio_16k
         )
-        stt_prompt = f"English conversation about: {chat.title}."
+        stt_prompt = _build_stt_initial_prompt(chat.title)
         try:
             stt_result = session.stt.transcribe(
                 audio_for_stt,
@@ -886,6 +909,8 @@ def _run_pipeline_turn(
         except TypeError:
             stt_result = session.stt.transcribe(audio_for_stt, sample_rate=SAMPLE_RATE)
         user_text = stt_result["text"] if isinstance(stt_result, dict) else str(stt_result)
+        if not re.sub(r"[^\w]", "", user_text):
+            user_text = ""
 
         tutor_resp: TutorResponse = session.orchestrator.process_turn(
             user_text,
@@ -1135,18 +1160,18 @@ def process_turn_handler(
     speaking_state = _safe_fsm_transition(session.fsm, "on_response_ready")
     now_str = time.strftime("%H:%M")
 
-    card_idx = len(chat.error_cards) + 1
-    chat.error_cards.append((card_idx, tutor_response.transcript, tutor_response.visual_card))
-
-    chat.messages.append(
-        ChatMessage(
-            sender="user",
-            text=tutor_response.transcript,
-            timestamp=now_str,
-            card=tutor_response.visual_card,
-            card_index=card_idx,
+    if tutor_response.transcript.strip():
+        card_idx = len(chat.error_cards) + 1
+        chat.error_cards.append((card_idx, tutor_response.transcript, tutor_response.visual_card))
+        chat.messages.append(
+            ChatMessage(
+                sender="user",
+                text=tutor_response.transcript,
+                timestamp=now_str,
+                card=tutor_response.visual_card,
+                card_index=card_idx,
+            )
         )
-    )
     chat.messages.append(
         ChatMessage(
             sender="tutor",
@@ -1174,6 +1199,26 @@ def process_turn_handler(
         _render_error_cards(chat),
         gr.update(choices=session.chat_choices(), value=chat.chat_id),
         mic_update,
+    )
+
+
+def _mark_processing_ui(
+    audio_input: tuple[int, np.ndarray] | None,
+    session: UISessionState,
+):
+    """Muestra feedback inmediato PROCESANDO y deshabilita Enviar mientras dura la inferencia."""
+    if session.active_chat is None or _is_locked(session.fsm) or audio_input is None:
+        return _skip(), _skip()
+    return (
+        _render_status_badge(SystemState.PROCESSING, "Transcribiendo y pensando..."),
+        gr.update(interactive=False),
+    )
+
+
+def _sync_send_btn_state(session: UISessionState):
+    """Sincroniza el botón Enviar con el estado actual de la StateMachine."""
+    return gr.update(
+        interactive=not _is_locked(session.fsm) and session.fsm.state != SystemState.IDLE
     )
 
 
@@ -1499,6 +1544,11 @@ def build_app() -> gr.Blocks:
         )
 
         send_btn.click(
+            fn=_mark_processing_ui,
+            inputs=[mic_input, session_state],
+            outputs=[status_banner, send_btn],
+            show_progress="hidden",
+        ).then(
             fn=process_turn_handler,
             inputs=[mic_input, session_state],
             outputs=[
@@ -1510,12 +1560,22 @@ def build_app() -> gr.Blocks:
                 chat_list,
                 mic_input,
             ],
+        ).then(
+            fn=_sync_send_btn_state,
+            inputs=[session_state],
+            outputs=[send_btn],
+            show_progress="hidden",
         )
 
         tts_output.stop(
             fn=on_audio_playback_end,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input],
+        ).then(
+            fn=_sync_send_btn_state,
+            inputs=[session_state],
+            outputs=[send_btn],
+            show_progress="hidden",
         )
 
         silence_timer = gr.Timer(value=SILENCE_TIMER_INTERVAL_SEC)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 import json
 import logging
 import os
@@ -39,6 +40,31 @@ class _OllamaCompactOutput(BaseModel):
 _OLLAMA_RESPONSE_SCHEMA: dict[str, Any] = _OllamaCompactOutput.model_json_schema()
 
 
+def _extract_complete_json_string_field(buffer: str, field_name: str) -> str | None:
+    """Extrae el valor de un campo string JSON ya cerrado dentro de un buffer parcial."""
+    match = re.search(rf'"{re.escape(field_name)}"\s*:\s*"', buffer)
+    if match is None:
+        return None
+    start_quote = match.end() - 1
+    idx = match.end()
+    escaped = False
+    while idx < len(buffer):
+        ch = buffer[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            raw_literal = buffer[start_quote : idx + 1]
+            try:
+                decoded = json.loads(raw_literal)
+                return decoded if isinstance(decoded, str) else None
+            except json.JSONDecodeError:
+                return None
+        idx += 1
+    return None
+
+
 class CognitiveOrchestrator:
     """Coordina historial conversacional, validación Pydantic y fallbacks."""
 
@@ -54,7 +80,12 @@ class CognitiveOrchestrator:
             maxlen=self.settings.max_history_turns * 2
         )
 
-    def process_turn(self, transcript: str, profile: SessionProfile) -> TutorResponse:
+    def process_turn(
+        self,
+        transcript: str,
+        profile: SessionProfile,
+        on_oral_ready: Callable[[str, float], None] | None = None,
+    ) -> TutorResponse:
         """Procesa un turno del usuario y devuelve una respuesta validada."""
         clean_transcript = transcript.strip()
         if not clean_transcript:
@@ -65,7 +96,11 @@ class CognitiveOrchestrator:
         # Hasta 2 intentos (llamada inicial + 1 reintento en caso de fallo completo)
         for attempt in range(1, 3):
             try:
-                raw_output = self._call_llm(messages, profile)
+                raw_output = (
+                    self._call_llm(messages, profile, on_oral_ready=on_oral_ready)
+                    if on_oral_ready is not None
+                    else self._call_llm(messages, profile)
+                )
                 response = self._parse_with_degradation(
                     raw_output, clean_transcript, profile
                 )
@@ -153,21 +188,60 @@ class CognitiveOrchestrator:
         ]
 
     def _call_llm(
-        self, messages: list[dict[str, str]], profile: SessionProfile
+        self,
+        messages: list[dict[str, str]],
+        profile: SessionProfile,
+        on_oral_ready: Callable[[str, float], None] | None = None,
     ) -> str:
-        """Invoca al proveedor LLM configurado exigiendo salida JSON."""
+        """Invoca al proveedor LLM configurado exigiendo salida JSON (con streaming en Ollama si hay callback)."""
         if self._provider == "ollama":
+            ollama_options = {
+                "num_ctx": 1024,
+                "num_predict": 140,
+                "temperature": 0.25,
+                "repeat_penalty": 1.15,
+            }
+            if on_oral_ready is not None:
+                stream = self._get_client().chat(
+                    model=self.settings.ollama_model,
+                    messages=messages,
+                    format=_OLLAMA_RESPONSE_SCHEMA,
+                    keep_alive="15m",
+                    stream=True,
+                    options=ollama_options,
+                )
+                parts: list[str] = []
+                fired = False
+                default_rate = self._default_rate(profile)
+                for chunk in stream:
+                    piece = (
+                        chunk.get("message", {}).get("content", "")
+                        if isinstance(chunk, dict)
+                        else getattr(getattr(chunk, "message", None), "content", "")
+                    )
+                    if piece:
+                        parts.append(str(piece))
+                        if not fired:
+                            accumulated = "".join(parts)
+                            oral_text = _extract_complete_json_string_field(
+                                accumulated, "reply"
+                            ) or _extract_complete_json_string_field(
+                                accumulated, "oral_response"
+                            )
+                            if oral_text and oral_text.strip():
+                                fired = True
+                                try:
+                                    on_oral_ready(oral_text.strip(), default_rate)
+                                except Exception as cb_exc:
+                                    logger.debug("Callback on_oral_ready omitido: %s", cb_exc)
+                return "".join(parts)
+
             res = self._get_client().chat(
                 model=self.settings.ollama_model,
                 messages=messages,
                 format=_OLLAMA_RESPONSE_SCHEMA,
                 keep_alive="15m",
-                options={
-                    "num_ctx": 1024,
-                    "num_predict": 140,
-                    "temperature": 0.25,
-                    "repeat_penalty": 1.15,
-                },
+                options=ollama_options,
             )
             return res["message"]["content"]
 

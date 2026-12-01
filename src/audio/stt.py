@@ -43,25 +43,32 @@ _DLL_DIR_HANDLES: list[Any] = []
 
 
 def _register_nvidia_dll_dirs() -> None:
-    """Registra carpetas binarias de ruedas `nvidia-*` en Windows para CUDA sin Toolkit."""
+    """Registra carpetas binarias CUDA/cuDNN en Windows (ruedas nvidia-* y Ollama cuda_v12)."""
     if os.name != "nt" or not hasattr(os, "add_dll_directory") or _DLL_DIR_HANDLES:
         return
 
-    search_roots: list[Path] = []
+    candidate_dirs: list[Path] = []
     for base in (*site.getsitepackages(), site.getusersitepackages(), *sys.path):
         if base:
-            p = Path(base)
-            if p.is_dir() and p not in search_roots:
-                search_roots.append(p)
+            root = Path(base)
+            if root.is_dir():
+                for rel in ("nvidia/cublas/bin", "nvidia/cudnn/bin"):
+                    candidate_dirs.append(root / rel)
 
-    for root in search_roots:
-        for rel in ("nvidia/cublas/bin", "nvidia/cudnn/bin"):
-            candidate = root / rel
-            if candidate.is_dir():
-                try:
-                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(candidate)))
-                except OSError:
-                    pass
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        candidate_dirs.append(
+            Path(local_appdata) / "Programs" / "Ollama" / "lib" / "ollama" / "cuda_v12"
+        )
+
+    seen: set[Path] = set()
+    for candidate in candidate_dirs:
+        if candidate.is_dir() and candidate not in seen:
+            seen.add(candidate)
+            try:
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(str(candidate)))
+            except OSError:
+                pass
 
 
 def resolve_whisper_model_name(model_size: str, prefer_english_model: bool = True) -> str:

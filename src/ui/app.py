@@ -380,6 +380,95 @@ THEME_TOGGLE_JS = """
 }
 """
 
+INIT_THEME_JS = """
+() => {
+    const url = new URL(window.location.href);
+    const currentParam = url.searchParams.get('__theme');
+    const isDark = currentParam === 'dark';
+
+    const applyTheme = () => {
+        const root = document.documentElement;
+        const body = document.body;
+        const app = document.querySelector('gradio-app');
+        [root, body, app].forEach(el => {
+            if (!el) return;
+            if (isDark) {
+                el.classList.add('dark');
+            } else {
+                el.classList.remove('dark');
+            }
+        });
+    };
+
+    applyTheme();
+    setTimeout(applyTheme, 60);
+    setTimeout(applyTheme, 250);
+
+    if (!currentParam) {
+        url.searchParams.set('__theme', 'light');
+        window.history.replaceState({}, '', url);
+    }
+    return isDark ? '🌙 Oscuro' : '☀️ Claro';
+}
+"""
+
+AUTOPLAY_TTS_JS = """
+() => {
+    const findAudio = (node) => {
+        if (!node) return null;
+        if (node.querySelector) {
+            const direct = node.querySelector('audio');
+            if (direct) return direct;
+            const all = node.querySelectorAll('*');
+            for (const el of all) {
+                if (el.shadowRoot) {
+                    const nested = findAudio(el.shadowRoot);
+                    if (nested) return nested;
+                }
+            }
+        }
+        return null;
+    };
+
+    let attempts = 0;
+    const tryPlay = () => {
+        const container = document.getElementById('yarna-tts-audio');
+        const audio = findAudio(container);
+        if (!audio || !(audio.currentSrc || audio.src)) {
+            if (attempts < 12) {
+                attempts += 1;
+                setTimeout(tryPlay, 80);
+            }
+            return;
+        }
+        const src = audio.currentSrc || audio.src;
+        if (!audio.paused && window.__yarnaLastPlayedSrc === src) {
+            return;
+        }
+        window.__yarnaLastPlayedSrc = src;
+        audio.muted = false;
+        audio.volume = 1.0;
+
+        const doPlay = () => {
+            const promise = audio.play();
+            if (promise && typeof promise.catch === 'function') {
+                promise.catch(() => {});
+            }
+        };
+
+        if (audio.readyState >= 2) {
+            doPlay();
+        } else {
+            audio.addEventListener('canplay', doPlay, { once: true });
+            audio.addEventListener('loadeddata', doPlay, { once: true });
+            doPlay();
+        }
+    };
+
+    tryPlay();
+}
+"""
+
 
 @dataclass
 class ChatMessage:
@@ -1539,10 +1628,19 @@ def build_app() -> gr.Blocks:
                     interactive=True,
                 )
 
+                waveform_opts_cls = getattr(gr, "WaveformOptions", None)
+                tts_kwargs: dict[str, Any] = {}
+                if callable(waveform_opts_cls):
+                    tts_kwargs["waveform_options"] = waveform_opts_cls(
+                        show_recording_waveform=False
+                    )
                 tts_output = gr.Audio(
                     label="🔊 Nota de voz de YARNA",
+                    elem_id="yarna-tts-audio",
+                    format="wav",
                     autoplay=True,
                     interactive=False,
+                    **tts_kwargs,
                 )
 
             # COLUMNA 3: Tarjetas de Errores (Canal Visual)
@@ -1708,6 +1806,13 @@ def build_app() -> gr.Blocks:
         _wire_auto_turn(mic_input.upload)
         _wire_auto_turn(send_btn.click)
 
+        tts_output.change(
+            fn=None,
+            inputs=None,
+            outputs=None,
+            js=AUTOPLAY_TTS_JS,
+        )
+
         tts_output.stop(
             fn=on_audio_playback_end,
             inputs=[session_state],
@@ -1729,6 +1834,13 @@ def build_app() -> gr.Blocks:
             inputs=[session_state],
             outputs=[silence_timer],
             show_progress="hidden",
+        )
+
+        demo.load(
+            fn=None,
+            inputs=None,
+            outputs=[theme_toggle],
+            js=INIT_THEME_JS,
         )
 
     return demo

@@ -337,6 +337,23 @@ CUSTOM_CSS = """
     color: var(--wa-text-main);
     line-height: 1.4;
 }
+
+/* Neutraliza el flash .pending/.generating de Gradio 5 sobre gr.HTML */
+.no-flicker-html,
+.no-flicker-html .pending,
+.no-flicker-html.pending,
+.no-flicker-html [class*="pending"] {
+    opacity: 1 !important;
+    animation: none !important;
+    transition: none !important;
+}
+.no-flicker-html .generating,
+.no-flicker-html .progress-bar-wrap,
+.no-flicker-html .eta-bar {
+    display: none !important;
+    animation: none !important;
+    border: none !important;
+}
 """
 
 THEME_TOGGLE_JS = """
@@ -1202,16 +1219,39 @@ def process_turn_handler(
     )
 
 
+def _timer_update(**kwargs: Any) -> Any:
+    """Devuelve actualización para gr.Timer compatible tanto con Gradio 5 como con stubs de test."""
+    timer_cls = getattr(gr, "Timer", None)
+    if callable(timer_cls):
+        return timer_cls(**kwargs)
+    return gr.update(**kwargs)
+
+
+def _sync_silence_timer(session: UISessionState) -> Any:
+    """Activa el timer solo una vez mientras escucha y antes del reenganche; si no, lo apaga."""
+    chat = session.active_chat
+    if (
+        chat is None
+        or session.fsm.state != SystemState.LISTENING
+        or chat.reengagement_sent
+    ):
+        return _timer_update(active=False)
+
+    timeout = float(LEVEL_PARAMS[chat.profile.level.value]["silence_timeout_sec"])
+    return _timer_update(value=timeout + 0.35, active=True)
+
+
 def _mark_processing_ui(
     audio_input: tuple[int, np.ndarray] | None,
     session: UISessionState,
 ):
-    """Muestra feedback inmediato PROCESANDO y deshabilita Enviar mientras dura la inferencia."""
+    """Muestra feedback inmediato PROCESANDO, deshabilita Enviar y apaga el timer durante el turno."""
     if session.active_chat is None or _is_locked(session.fsm) or audio_input is None:
-        return _skip(), _skip()
+        return _skip(), _skip(), _skip()
     return (
         _render_status_badge(SystemState.PROCESSING, "Transcribiendo y pensando..."),
         gr.update(interactive=False),
+        _timer_update(active=False),
     )
 
 
@@ -1422,12 +1462,16 @@ def build_app() -> gr.Blocks:
             with gr.Column(scale=5, min_width=320, elem_classes=["wa-column"]):
                 status_banner = gr.HTML(
                     value=_render_status_badge(SystemState.IDLE),
+                    elem_classes=["no-flicker-html"],
                 )
                 with gr.Row():
                     resume_btn = gr.Button("▶ Escuchar", variant="primary", size="sm", scale=1)
                     stop_btn = gr.Button("⏹ Pausar", variant="stop", size="sm", scale=1)
 
-                chat_window = gr.HTML(value=_render_chat_window(None))
+                chat_window = gr.HTML(
+                    value=_render_chat_window(None),
+                    elem_classes=["no-flicker-html"],
+                )
 
                 mic_input = gr.Audio(
                     sources=["microphone", "upload"],
@@ -1454,7 +1498,10 @@ def build_app() -> gr.Blocks:
                 gr.Markdown(
                     "<small>🟠 <b>Ámbar:</b> Gramática &nbsp;|&nbsp; 🟣 <b>Violeta:</b> Registro/Pragmática</small>"
                 )
-                error_cards_panel = gr.HTML(value=_render_error_cards(None))
+                error_cards_panel = gr.HTML(
+                    value=_render_error_cards(None),
+                    elem_classes=["no-flicker-html"],
+                )
 
         # Eventos de pantalla de configuración
         scenario_suggestions.change(
@@ -1462,6 +1509,8 @@ def build_app() -> gr.Blocks:
             inputs=[scenario_suggestions],
             outputs=[scenario_input],
         )
+
+        silence_timer = gr.Timer(value=10.35, active=False)
 
         start_chat_btn.click(
             fn=start_new_chat_from_setup,
@@ -1486,6 +1535,11 @@ def build_app() -> gr.Blocks:
                 mic_input,
                 send_btn,
             ],
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
         # Botón "Otro Chat": vuelve a mostrar la pantalla de configuración
@@ -1501,6 +1555,11 @@ def build_app() -> gr.Blocks:
                 scenario_input,
                 scenario_suggestions,
             ],
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
         # Carpetas y cambio entre chats
@@ -1528,6 +1587,11 @@ def build_app() -> gr.Blocks:
                 mic_input,
                 send_btn,
             ],
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
         # Controles de voz y turnos
@@ -1535,18 +1599,28 @@ def build_app() -> gr.Blocks:
             fn=resume_session_handler,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input, send_btn],
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
         stop_btn.click(
             fn=stop_session_handler,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input, send_btn],
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
         send_btn.click(
             fn=_mark_processing_ui,
             inputs=[mic_input, session_state],
-            outputs=[status_banner, send_btn],
+            outputs=[status_banner, send_btn, silence_timer],
             show_progress="hidden",
         ).then(
             fn=process_turn_handler,
@@ -1565,6 +1639,11 @@ def build_app() -> gr.Blocks:
             inputs=[session_state],
             outputs=[send_btn],
             show_progress="hidden",
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
         tts_output.stop(
@@ -1576,13 +1655,22 @@ def build_app() -> gr.Blocks:
             inputs=[session_state],
             outputs=[send_btn],
             show_progress="hidden",
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
         )
 
-        silence_timer = gr.Timer(value=SILENCE_TIMER_INTERVAL_SEC)
         silence_timer.tick(
             fn=check_silence_timeout,
             inputs=[session_state],
             outputs=[session_state, status_banner, chat_window],
+            show_progress="hidden",
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
             show_progress="hidden",
         )
 

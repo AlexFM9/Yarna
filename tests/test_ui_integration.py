@@ -315,6 +315,45 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
         self.assertEqual(chat.messages[0].sender, "tutor")
         self.assertIn("wa-chat-messages", res[3])
 
+    def test_silence_timer_is_one_shot_and_css_disables_pending_flicker(self) -> None:
+        """El timer solo se activa en LISTENING antes del reenganche y el CSS bloquea .pending."""
+        self.assertIn(".no-flicker-html", ui_app.CUSTOM_CSS)
+
+        session = self._build_session_with_strict_fsm()
+        chat = session.active_chat
+        assert chat is not None
+
+        def _timer_props(res: object) -> tuple[object, object]:
+            if isinstance(res, dict):
+                return res.get("active"), res.get("value")
+            return getattr(res, "active", None), getattr(res, "value", None)
+
+        # En IDLE debe estar apagado
+        active_idle, _ = _timer_props(ui_app._sync_silence_timer(session))
+        self.assertFalse(active_idle)
+
+        # En LISTENING y sin reenganche debe activarse con timeout + 0.35 s
+        ui_app._safe_fsm_transition(session.fsm, "start_session")
+        active_listen, value_listen = _timer_props(ui_app._sync_silence_timer(session))
+        self.assertTrue(active_listen)
+        self.assertAlmostEqual(float(value_listen), 10.35, places=2)
+
+        # Tras enviar el único reenganche, el timer queda apagado
+        chat.reengagement_sent = True
+        active_after_reeng, _ = _timer_props(ui_app._sync_silence_timer(session))
+        self.assertFalse(active_after_reeng)
+
+        # En SPEAKING debe quedar apagado aunque reengagement_sent sea False
+        chat.reengagement_sent = False
+        session.fsm.on_speech_ended()
+        session.fsm.on_response_ready()
+        active_speaking, _ = _timer_props(ui_app._sync_silence_timer(session))
+        self.assertFalse(active_speaking)
+
+        if importlib.util.find_spec("gradio") is not None:
+            demo = ui_app.build_app()
+            self.assertIsNotNone(demo)
+
 
 if __name__ == "__main__":
     unittest.main()

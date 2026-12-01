@@ -178,8 +178,34 @@ class TestFasterWhisperSTT(unittest.TestCase):
         self.assertGreater(res["confidence"], 0.8)
         self.assertEqual(fake_model.calls[0]["len"], int(0.5 * SAMPLE_RATE))
         self.assertEqual(fake_model.calls[0]["beam_size"], 2)
+        self.assertEqual(fake_model.calls[0]["temperature"], 0.0)
         self.assertEqual(fake_model.calls[0]["initial_prompt"], "Coffee shop dialogue.")
         self.assertFalse(fake_model.calls[0]["vad_filter"])
+
+    def test_transcribe_discards_silence_hallucinations(self) -> None:
+        """Descarta segmentos marcados por Whisper como no-voz con baja logprob."""
+
+        class HallucinatingModel:
+            def transcribe(self, audio: np.ndarray, **kwargs: object):
+                segs = [
+                    SimpleNamespace(
+                        text="Thank you for watching.",
+                        start=0.0,
+                        end=1.0,
+                        avg_logprob=-1.5,
+                        no_speech_prob=0.95,
+                    )
+                ]
+                return iter(segs), None
+
+        stt = FasterWhisperSTT(model_size="base", device="cpu", compute_type="int8")
+        stt._model = HallucinatingModel()
+        pcm = 0.2 * np.sin(2.0 * np.pi * 200.0 * np.linspace(0, 0.3, int(0.3 * SAMPLE_RATE))).astype(
+            np.float32
+        )
+        res = stt.transcribe(pcm)
+        self.assertEqual(res["text"], "")
+        self.assertEqual(res["segments"], [])
 
     def test_decode_runtime_cuda_error_falls_back_to_cpu(self) -> None:
         """Si CTranslate2 falla en inferencia CUDA (ej. cublas64_12.dll), cae a CPU INT8."""

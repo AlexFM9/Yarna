@@ -277,6 +277,44 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
         self.assertIn("p95_latency_sec", metrics)
         self.assertIn("rtf", metrics)
 
+    def test_ui_empty_transcript_prompt_and_autoscroll_container(self) -> None:
+        """Silencio no crea burbuja/tarjeta vacía, prompt STT está en inglés y chat usa wa-chat-messages."""
+        self.assertEqual(
+            ui_app._build_stt_initial_prompt("Pedir en una cafetería"),
+            "Ordering food and drinks at a coffee shop in English.",
+        )
+
+        session = self._build_session_with_strict_fsm()
+        ui_app._safe_fsm_transition(session.fsm, "start_session")
+        chat = session.active_chat
+        assert chat is not None
+        sample_pcm = (
+            SAMPLE_RATE,
+            (0.2 * np.sin(2.0 * np.pi * 220.0 * np.linspace(0, 0.3, int(0.3 * SAMPLE_RATE)))).astype(
+                np.float32
+            ),
+        )
+
+        orig_runner = ui_app._run_pipeline_turn
+        try:
+            ui_app._run_pipeline_turn = lambda sess, ch, aud: (
+                TutorResponse(
+                    transcript="",
+                    oral_response="Sorry, I didn't hear anything.",
+                    visual_card=VisualCard(),
+                    prosody_flags=ProsodyFlags(rate=0.8),
+                ),
+                None,
+            )
+            res = ui_app.process_turn_handler(sample_pcm, session)
+        finally:
+            ui_app._run_pipeline_turn = orig_runner
+
+        self.assertEqual(len(chat.error_cards), 0)
+        self.assertEqual(len(chat.messages), 1)
+        self.assertEqual(chat.messages[0].sender, "tutor")
+        self.assertIn("wa-chat-messages", res[3])
+
 
 if __name__ == "__main__":
     unittest.main()

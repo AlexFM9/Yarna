@@ -95,6 +95,12 @@ def test_build_system_prompt_includes_profile_params() -> None:
     assert "Formal" in prompt
     assert "1.05" in prompt
 
+    compact_prompt = build_system_prompt(profile, compact_schema=True)
+    assert "Entrevista de trabajo" in compact_prompt
+    assert "B2/C1" in compact_prompt
+    assert "reply" in compact_prompt
+    assert "category" in compact_prompt
+
 
 def test_reengagement_prompt_varies_by_level() -> None:
     p_a2 = get_reengagement_prompt(SessionProfile(level=CEFRLevel.A2))
@@ -229,3 +235,52 @@ def test_orchestrator_cleans_false_positive_visual_card() -> None:
     assert resp.visual_card.category == CorrectionCategory.OK
     assert resp.visual_card.correction == ""
     assert resp.visual_card.explanation == ""
+
+
+def test_orchestrator_parses_compact_ollama_json() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.B2_C1)
+    compact_grammar_json = json.dumps(
+        {
+            "reply": "I went to the office early too.",
+            "category": "grammar",
+            "correction": "I went to work yesterday.",
+            "explanation": "Usa el pasado 'went'.",
+        }
+    )
+
+    with patch.object(orch, "_call_llm", return_value=compact_grammar_json):
+        resp = orch.process_turn("I go to work yesterday", profile)
+
+    assert resp.transcript == "I go to work yesterday"
+    assert resp.oral_response == "I went to the office early too."
+    assert resp.visual_card.category == CorrectionCategory.GRAMMAR
+    assert resp.visual_card.correction == "I went to work yesterday."
+    assert resp.prosody_flags.rate == 1.05
+
+    compact_ok_json = json.dumps({"reply": "Sure!", "category": "ok"})
+    with patch.object(orch, "_call_llm", return_value=compact_ok_json):
+        resp_ok = orch.process_turn("I would like a coffee.", profile)
+
+    assert resp_ok.oral_response == "Sure!"
+    assert resp_ok.visual_card == VisualCard()
+
+
+def test_orchestrator_cleans_empty_non_ok_visual_card() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+    empty_non_ok = json.dumps(
+        {
+            "oral_response": "Sounds great!",
+            "visual_card": {
+                "correction": "",
+                "category": "grammar",
+                "explanation": "",
+            },
+        }
+    )
+
+    with patch.object(orch, "_call_llm", return_value=empty_non_ok):
+        resp = orch.process_turn("Sounds good", profile)
+
+    assert resp.visual_card == VisualCard()

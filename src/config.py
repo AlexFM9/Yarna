@@ -22,13 +22,13 @@ LEVEL_PARAMS: dict[str, dict[str, float]] = {
         "speech_rate": 0.80,
         "piper_length_scale": 1.25,
         "vad_silence_sec": 2.0,
-        "silence_timeout_sec": 10.0,
+        "silence_timeout_sec": 90.0,
     },
     "B2/C1": {
         "speech_rate": 1.05,
         "piper_length_scale": 0.95,
         "vad_silence_sec": 0.9,
-        "silence_timeout_sec": 7.0,
+        "silence_timeout_sec": 75.0,
     },
 }
 

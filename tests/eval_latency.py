@@ -174,6 +174,22 @@ def _load_pipeline_stages() -> tuple[
     return vad_fn, stt_fn, llm_fn, tts_fn
 
 
+def _build_real_or_synthetic_utterance(
+    tts_fn: Callable[[str, float], np.ndarray], duration_sec: float
+) -> tuple[np.ndarray, float]:
+    """Usa audio hablado generado por Piper si existe modelo ONNX; si no, onda sintética."""
+    try:
+        from pathlib import Path
+
+        if Path(Settings().piper_model_path).exists():
+            spoken = np.asarray(tts_fn(DEFAULT_UTTERANCE_TEXT, 1.0), dtype=np.float32)
+            if spoken.size > 0 and float(np.max(np.abs(spoken))) > 1e-3:
+                return spoken, spoken.size / SAMPLE_RATE
+    except Exception:
+        pass
+    return _build_synthetic_utterance(duration_sec=duration_sec), duration_sec
+
+
 def run_latency_profile(
     num_turns: int = 20,
     audio_duration_sec: float = 2.5,
@@ -184,13 +200,16 @@ def run_latency_profile(
     Antes de medir se ejecutan `warmup_turns` turnos completos descartados (carga de modelos,
     compilación de la gramática JSON, primera síntesis). Después se miden `num_turns` turnos.
     """
+    FALLBACK_REASONS.clear()
     vad_fn, stt_fn, llm_fn, tts_fn = _load_pipeline_stages()
     profile = SessionProfile(
         level=CEFRLevel.A2,
         register_mode=SocialRegister.EVERYDAY,
         scenario="Pedir en una cafetería",
     )
-    sample_audio = _build_synthetic_utterance(duration_sec=audio_duration_sec)
+    sample_audio, effective_duration_sec = _build_real_or_synthetic_utterance(
+        tts_fn, audio_duration_sec
+    )
 
     # Calentamiento previo: turnos completos NO incluidos en las métricas.
     warmup_start = time.perf_counter()
@@ -233,7 +252,7 @@ def run_latency_profile(
     mean_tts = float(np.mean(tts_times))
     mean_total = float(np.mean(total_times))
     p95_total = float(np.percentile(total_times, 95))
-    rtf = mean_total / audio_duration_sec
+    rtf = mean_total / max(1e-6, effective_duration_sec)
 
     return {
         "num_turns": float(num_turns),

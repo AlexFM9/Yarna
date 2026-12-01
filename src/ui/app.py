@@ -709,11 +709,11 @@ def _build_shared_pipeline() -> _SharedPipeline:
 
 
 def warmup_shared_pipeline() -> None:
-    """Pre-calienta STT / Orchestrator / TTS al arrancar (usa warmup() de cada capa si existe)."""
+    """Pre-calienta VAD / STT / Orchestrator / TTS al arrancar (usa warmup() de cada capa si existe)."""
     shared = _build_shared_pipeline()
     if shared.warmed:
         return
-    for name in ("stt", "orchestrator", "tts"):
+    for name in ("vad", "stt", "orchestrator", "tts"):
         component = getattr(shared, name)
         warmup_fn = getattr(component, "warmup", None)
         if callable(warmup_fn):
@@ -743,6 +743,35 @@ def _reset_orchestrator_history(session: UISessionState) -> None:
             reset_fn()
         except NotImplementedError:
             pass
+
+
+def _sync_orchestrator_history(session: UISessionState, chat: ChatThread | None) -> None:
+    """Sincroniza la memoria deslizante del orquestador con los turnos del chat seleccionado."""
+    if chat is None:
+        _reset_orchestrator_history(session)
+        return
+
+    orchestrator = session.orchestrator
+    if orchestrator is None and _SHARED.built:
+        orchestrator = _SHARED.orchestrator
+
+    load_fn = getattr(orchestrator, "load_history", None)
+    if callable(load_fn):
+        turns: list[tuple[str, str]] = []
+        pending_user: str | None = None
+        for msg in chat.messages:
+            if msg.sender == "user":
+                pending_user = msg.text
+            elif msg.sender == "tutor" and pending_user is not None:
+                turns.append((pending_user, msg.text))
+                pending_user = None
+        try:
+            load_fn(turns)
+            return
+        except NotImplementedError:
+            pass
+
+    _reset_orchestrator_history(session)
 
 
 def _to_int16_audio(tts_audio: tuple[int, np.ndarray] | None) -> tuple[int, np.ndarray] | None:
@@ -823,12 +852,39 @@ def _run_pipeline_turn(
             trimmed_audio = session.vad.extract_speech_segment(audio_16k, level=level_key)
         else:
             trimmed_audio = session.vad.process_chunk(audio_16k, level=level_key)
+
+        if (
+            trimmed_audio is not None
+            and len(trimmed_audio) == 0
+            and float(np.max(np.abs(audio_16k))) < 5e-4
+        ):
+            silent_resp = TutorResponse(
+                transcript="",
+                oral_response="Sorry, I didn't hear anything. Could you speak a bit closer to the mic?",
+                visual_card=VisualCard(),
+                prosody_flags=ProsodyFlags(rate=level_cfg["speech_rate"], pitch=0.0),
+            )
+            tts_silent = session.tts.synthesize(
+                silent_resp.oral_response, silent_resp.prosody_flags.rate
+            )
+            if isinstance(tts_silent, tuple) and len(tts_silent) == 2:
+                return silent_resp, (int(tts_silent[0]), tts_silent[1])
+            return silent_resp, (SAMPLE_RATE, tts_silent)
+
         audio_for_stt = (
             trimmed_audio
             if trimmed_audio is not None and len(trimmed_audio) > 0
             else audio_16k
         )
-        stt_result = session.stt.transcribe(audio_for_stt, sample_rate=SAMPLE_RATE)
+        stt_prompt = f"English conversation about: {chat.title}."
+        try:
+            stt_result = session.stt.transcribe(
+                audio_for_stt,
+                sample_rate=SAMPLE_RATE,
+                initial_prompt=stt_prompt,
+            )
+        except TypeError:
+            stt_result = session.stt.transcribe(audio_for_stt, sample_rate=SAMPLE_RATE)
         user_text = stt_result["text"] if isinstance(stt_result, dict) else str(stt_result)
 
         tutor_resp: TutorResponse = session.orchestrator.process_turn(
@@ -979,9 +1035,17 @@ def switch_chat_handler(selected_chat_id: str, session: UISessionState):
         session.active_chat_id = selected_chat_id
     chat = session.active_chat
     if chat is None:
-        return session, gr.update(), gr.update(), gr.update(), gr.update()
+        return (
+            session,
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+        )
 
-    _reset_orchestrator_history(session)
+    _sync_orchestrator_history(session, chat)
     state = _safe_fsm_transition(session.fsm, "start_session")
     session.last_activity_ts = time.monotonic()
     return (
@@ -990,6 +1054,8 @@ def switch_chat_handler(selected_chat_id: str, session: UISessionState):
         _render_status_badge(state, f"{chat.title} ({chat.level_label})"),
         _render_chat_window(chat),
         _render_error_cards(chat),
+        gr.update(interactive=True),
+        gr.update(interactive=True),
     )
 
 
@@ -1062,7 +1128,9 @@ def process_turn_handler(
 
     chat.reengagement_sent = False
     _safe_fsm_transition(session.fsm, "on_speech_ended")
+    t_turn_start = time.perf_counter()
     tutor_response, tts_audio = _run_pipeline_turn(session, chat, audio_16k)
+    turn_elapsed = time.perf_counter() - t_turn_start
 
     speaking_state = _safe_fsm_transition(session.fsm, "on_response_ready")
     now_str = time.strftime("%H:%M")
@@ -1093,7 +1161,9 @@ def process_turn_handler(
         status_html = _render_status_badge(final_state, "Modo simulado · Tu turno")
         mic_update = gr.update(value=None, interactive=True)
     else:
-        status_html = _render_status_badge(speaking_state, "Reproduciendo respuesta")
+        status_html = _render_status_badge(
+            speaking_state, f"⚡ {turn_elapsed:.2f}s · Reproduciendo respuesta"
+        )
         mic_update = gr.update(interactive=False)
 
     return (
@@ -1410,6 +1480,8 @@ def build_app() -> gr.Blocks:
                 status_banner,
                 chat_window,
                 error_cards_panel,
+                mic_input,
+                send_btn,
             ],
         )
 

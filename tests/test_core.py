@@ -197,3 +197,35 @@ def test_orchestrator_empty_transcript_skips_llm() -> None:
 
     mock_call.assert_not_called()
     assert resp.oral_response == CONTINGENCY_ORAL_RESPONSE
+
+
+def test_orchestrator_load_history_and_warmup() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock", max_history_turns=1))
+    orch.load_history([("Turn 1 user", "Turn 1 tutor"), ("Turn 2 user", "Turn 2 tutor")])
+    assert len(orch._history) == 2
+    assert orch._history[0]["content"] == "Turn 2 user"
+    assert orch._history[1]["content"] == "Turn 2 tutor"
+    orch.warmup()
+
+
+def test_orchestrator_cleans_false_positive_visual_card() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+    false_error_json = json.dumps(
+        {
+            "oral_response": "Sure, coming right up!",
+            "visual_card": {
+                "correction": "I would like a coffee.",
+                "category": "grammar",
+                "explanation": "Falsa corrección.",
+            },
+            "prosody_flags": {"rate": 0.8, "pitch": 0.0},
+        }
+    )
+
+    with patch.object(orch, "_call_llm", return_value=false_error_json):
+        resp = orch.process_turn("I would like a coffee", profile)
+
+    assert resp.visual_card.category == CorrectionCategory.OK
+    assert resp.visual_card.correction == ""
+    assert resp.visual_card.explanation == ""

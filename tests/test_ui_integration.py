@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -206,13 +208,71 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
             res_with_audio = ui_app.process_turn_handler(sample_pcm, session)
             self.assertEqual(session.fsm.state, SystemState.SPEAKING)
             self.assertIsNotNone(res_with_audio[2])
+            self.assertEqual(res_with_audio[2][1].dtype, np.int16)
             self.assertFalse(res_with_audio[6]["interactive"])
         finally:
             ui_app._run_pipeline_turn = orig_runner
 
+    def test_check_silence_timeout_sends_once_and_stops_spam(self) -> None:
+        """Verifica que el tutor envía 1 único reenganche y no spamea en ticks sucesivos."""
+        session = self._build_session_with_strict_fsm()
+        ui_app._safe_fsm_transition(session.fsm, "start_session")
+        chat = session.active_chat
+        assert chat is not None
+        session.last_activity_ts = time.monotonic() - 30.0
+
+        res1 = ui_app.check_silence_timeout(session)
+        self.assertTrue(chat.reengagement_sent)
+        self.assertEqual(len(chat.messages), 1)
+        self.assertIs(res1[0], session)
+
+        # Siguientes ticks sin respuesta del alumno no deben añadir más mensajes ni repintar.
+        res2 = ui_app.check_silence_timeout(session)
+        res3 = ui_app.check_silence_timeout(session)
+        self.assertEqual(len(chat.messages), 1)
+        self.assertEqual(res2[0], ui_app._skip())
+        self.assertEqual(res3[0], ui_app._skip())
+
+    def test_resample_48k_and_multichat_history_sync(self) -> None:
+        """Verifica re-muestreo antialiasing 48k -> 16k y sincronización de historial al cambiar chat."""
+        audio_48k = (0.3 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 1.0, 48000))).astype(
+            np.float32
+        )
+        pcm_16k = ui_app._ensure_audio_16k_mono((48000, audio_48k))
+        self.assertIsNotNone(pcm_16k)
+        assert pcm_16k is not None
+        self.assertEqual(pcm_16k.size, SAMPLE_RATE)
+
+        session = self._build_session_with_strict_fsm()
+        loaded_turns: list[list[tuple[str, str]]] = []
+        session.orchestrator = SimpleNamespace(
+            load_history=lambda turns: loaded_turns.append(list(turns)),
+            reset_history=lambda: loaded_turns.append([]),
+        )
+        chat_b = session._create_thread(
+            title="Entrevista",
+            folder="Trabajo y Estudios",
+            level_label="B2",
+            register_mode=SocialRegister.FORMAL,
+        )
+        chat_b.messages.append(
+            ui_app.ChatMessage(sender="user", text="Hello", timestamp="10:00")
+        )
+        chat_b.messages.append(
+            ui_app.ChatMessage(sender="tutor", text="Hi! Tell me about yourself.", timestamp="10:00")
+        )
+        session.chats[chat_b.chat_id] = chat_b
+
+        res = ui_app.switch_chat_handler(chat_b.chat_id, session)
+        self.assertEqual(loaded_turns[-1], [("Hello", "Hi! Tell me about yourself.")])
+        self.assertEqual(len(res), 7)
+        self.assertTrue(res[5]["interactive"])
+
     def test_eval_latency_profile_runs_cleanly(self) -> None:
         """Comprueba que eval_latency.py ejecuta sin errores con las firmas reales de Capa 3."""
-        metrics = run_latency_profile(num_turns=2, audio_duration_sec=0.5)
+        mock_settings = ui_app.Settings(llm_provider="mock", whisper_device="cpu")
+        with patch("tests.eval_latency.Settings", return_value=mock_settings):
+            metrics = run_latency_profile(num_turns=2, audio_duration_sec=0.5, warmup_turns=0)
         self.assertEqual(metrics["num_turns"], 2.0)
         self.assertIn("p95_latency_sec", metrics)
         self.assertIn("rtf", metrics)

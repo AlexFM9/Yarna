@@ -144,7 +144,7 @@ class TestFasterWhisperSTT(unittest.TestCase):
                 self.assertEqual(stt_cpu.compute_type, "int8")
 
     def test_transcribe_contract_and_resampling(self) -> None:
-        """Verifica re-muestreo de 44.1 kHz a 16 kHz, beam_size=1 y formato de salida."""
+        """Verifica re-muestreo de 44.1 kHz a 16 kHz, beam_size=2, initial_prompt y salida."""
 
         class FakeWhisperModel:
             def __init__(self) -> None:
@@ -166,14 +166,72 @@ class TestFasterWhisperSTT(unittest.TestCase):
             2.0 * np.pi * 220.0 * np.linspace(0.0, 0.5, 22050, endpoint=False)
         ).astype(np.float32)
 
-        res = stt.transcribe(audio_44k, sample_rate=44100, language="en")
+        res = stt.transcribe(
+            audio_44k,
+            sample_rate=44100,
+            language="en",
+            initial_prompt="Coffee shop dialogue.",
+        )
         self.assertEqual(res["text"], "Hello there")
         self.assertEqual(res["inicio_ms"], 100)
         self.assertEqual(res["fin_ms"], 900)
         self.assertGreater(res["confidence"], 0.8)
         self.assertEqual(fake_model.calls[0]["len"], int(0.5 * SAMPLE_RATE))
-        self.assertEqual(fake_model.calls[0]["beam_size"], 1)
+        self.assertEqual(fake_model.calls[0]["beam_size"], 2)
+        self.assertEqual(fake_model.calls[0]["initial_prompt"], "Coffee shop dialogue.")
         self.assertFalse(fake_model.calls[0]["vad_filter"])
+
+    def test_decode_runtime_cuda_error_falls_back_to_cpu(self) -> None:
+        """Si CTranslate2 falla en inferencia CUDA (ej. cublas64_12.dll), cae a CPU INT8."""
+
+        class FailThenCpuModel:
+            def __init__(self, fail: bool) -> None:
+                self.fail = fail
+
+            def transcribe(self, audio: np.ndarray, **kwargs: object):
+                if self.fail:
+                    raise RuntimeError("Library cublas64_12.dll is not found")
+                return iter([SimpleNamespace(text=" Recovered ", start=0.0, end=0.5, avg_logprob=-0.1)]), None
+
+        stt = FasterWhisperSTT(model_size="base", device="cuda", compute_type="float16")
+        stt._model = FailThenCpuModel(fail=True)
+
+        def fake_reload() -> None:
+            if stt._model is None:
+                stt._model = FailThenCpuModel(fail=False)
+
+        with patch.object(stt, "_ensure_model_loaded", side_effect=fake_reload):
+            pcm = 0.2 * np.sin(2.0 * np.pi * 200.0 * np.linspace(0, 0.3, int(0.3 * SAMPLE_RATE))).astype(
+                np.float32
+            )
+            res = stt.transcribe(pcm)
+
+        self.assertEqual(res["text"], "Recovered")
+        self.assertEqual(res["device"], "cpu")
+        self.assertEqual(res["model_name"], "base.en")
+
+    def test_vad_low_gain_extract_and_warmups(self) -> None:
+        """Comprueba recorte VAD sobre voz suave y ejecución segura de warmup() en VAD/TTS."""
+        vad = VoiceActivityDetector(sample_rate=SAMPLE_RATE, use_silero=False)
+        vad.warmup()
+
+        t = np.linspace(0.0, 0.4, int(0.4 * SAMPLE_RATE), endpoint=False)
+        low_gain_speech = (0.012 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32)
+        full = np.concatenate(
+            [
+                np.zeros(int(1.0 * SAMPLE_RATE), dtype=np.float32),
+                low_gain_speech,
+                np.zeros(int(1.0 * SAMPLE_RATE), dtype=np.float32),
+            ]
+        )
+        trimmed = vad.extract_speech_segment(full, level="A2")
+        self.assertGreater(trimmed.size, int(0.3 * SAMPLE_RATE))
+        self.assertLess(trimmed.size, int(1.5 * SAMPLE_RATE))
+
+        tts = PiperTTSEngine(use_cuda=False, auto_download=False)
+        tts.model_path = Path("non_existent.onnx")
+        tts.config_path = Path("non_existent.onnx.json")
+        tts.warmup()
 
 
 class TestPiperTTS(unittest.TestCase):

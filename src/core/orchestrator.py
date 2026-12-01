@@ -6,6 +6,7 @@ from collections import deque
 import json
 import logging
 import os
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 from src.config import LEVEL_PARAMS, Settings
 from src.core.prompts import build_system_prompt
 from src.core.schemas import (
+    CorrectionCategory,
     ProsodyFlags,
     SessionProfile,
     TutorResponse,
@@ -69,6 +71,35 @@ class CognitiveOrchestrator:
         """Limpia el buffer de memoria conversacional."""
         self._history.clear()
 
+    def load_history(self, turns: list[tuple[str, str]]) -> None:
+        """Carga en la ventana deslizante una lista de turnos `(usuario, tutor)`."""
+        self._history.clear()
+        for user_text, tutor_text in turns:
+            clean_user = user_text.strip()
+            clean_tutor = tutor_text.strip()
+            if clean_user:
+                self._history.append({"role": "user", "content": clean_user})
+            if clean_tutor:
+                self._history.append({"role": "assistant", "content": clean_tutor})
+
+    def warmup(self, profile: SessionProfile | None = None) -> None:
+        """Pre-carga el modelo LLM local y compila la gramática JSON antes del primer turno."""
+        if self._provider == "mock":
+            return
+        if self._provider == "ollama":
+            sample_profile = profile or SessionProfile()
+            messages = self._build_messages("Hello.", sample_profile)
+            try:
+                self._get_client().chat(
+                    model=self.settings.ollama_model,
+                    messages=messages,
+                    format=TutorResponse.model_json_schema(),
+                    keep_alive="15m",
+                    options={"num_ctx": 1024, "num_predict": 60, "temperature": 0.2},
+                )
+            except Exception as exc:
+                logger.warning("Warmup de Ollama omitido: %s", exc)
+
     def _get_client(self) -> Any:
         """Inicializa y reutiliza el cliente del proveedor LLM configurado."""
         if self._client is not None:
@@ -108,6 +139,12 @@ class CognitiveOrchestrator:
                 model=self.settings.ollama_model,
                 messages=messages,
                 format=TutorResponse.model_json_schema(),
+                keep_alive="15m",
+                options={
+                    "num_ctx": 1024,
+                    "num_predict": 140,
+                    "temperature": 0.3,
+                },
             )
             return res["message"]["content"]
 
@@ -171,6 +208,11 @@ class CognitiveOrchestrator:
         """Obtiene la velocidad de habla por defecto según el nivel MCER."""
         return LEVEL_PARAMS.get(profile.level.value, {}).get("speech_rate", 1.0)
 
+    @staticmethod
+    def _normalize_for_compare(text: str) -> str:
+        cleaned = re.sub(r"[^\w\s]", "", text.lower())
+        return re.sub(r"\s+", " ", cleaned).strip()
+
     def _parse_with_degradation(
         self, raw_output: str, transcript: str, profile: SessionProfile
     ) -> TutorResponse:
@@ -186,6 +228,15 @@ class CognitiveOrchestrator:
         try:
             visual_card = VisualCard.model_validate(data.get("visual_card") or {})
         except ValidationError:
+            visual_card = VisualCard()
+
+        # Evita falsos errores visuales si el LLM marcó error con la misma frase o dijo 'ok'.
+        if visual_card.category == CorrectionCategory.OK:
+            visual_card = VisualCard()
+        elif visual_card.correction.strip() and (
+            self._normalize_for_compare(visual_card.correction)
+            == self._normalize_for_compare(transcript)
+        ):
             visual_card = VisualCard()
 
         default_rate = self._default_rate(profile)

@@ -205,20 +205,26 @@ class FasterWhisperSTT:
 
         return chosen_device, chosen_compute
 
+    def _build_whisper_model(self) -> Any:
+        """Instancia `WhisperModel` limitando hilos en CPU para evitar contención Hyper-Threading."""
+        from faster_whisper import WhisperModel
+
+        kwargs: dict[str, Any] = {
+            "device": self.device,
+            "compute_type": self.compute_type,
+            "download_root": self.download_root,
+        }
+        if self.device == "cpu":
+            kwargs["cpu_threads"] = min(4, max(1, os.cpu_count() or 4))
+        return WhisperModel(self.model_name, **kwargs)
+
     def _ensure_model_loaded(self) -> None:
         """Carga en memoria `WhisperModel` bajo demanda y aplica fallback a CPU si falla CUDA."""
         if self._model is not None:
             return
 
-        from faster_whisper import WhisperModel
-
         try:
-            self._model = WhisperModel(
-                self.model_name,
-                device=self.device,
-                compute_type=self.compute_type,
-                download_root=self.download_root,
-            )
+            self._model = self._build_whisper_model()
         except Exception as exc:
             # Si CUDA falla (p. ej. falta cuDNN/cuBLAS o memoria VRAM), no bloqueamos el tutor:
             # degradamos automáticamente a CPU INT8 y actualizamos el estado interno.
@@ -230,12 +236,7 @@ class FasterWhisperSTT:
             )
             self.device = "cpu"
             self.compute_type = "int8"
-            self._model = WhisperModel(
-                self.model_name,
-                device=self.device,
-                compute_type=self.compute_type,
-                download_root=self.download_root,
-            )
+            self._model = self._build_whisper_model()
 
     @staticmethod
     def _resample_if_needed(audio: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -319,6 +320,11 @@ class FasterWhisperSTT:
             start_ms = int(round(float(getattr(seg, "start", 0.0)) * 1000))
             end_ms = int(round(float(getattr(seg, "end", 0.0)) * 1000))
             avg_logprob = float(getattr(seg, "avg_logprob", -1.0))
+            no_speech_prob = float(getattr(seg, "no_speech_prob", 0.0))
+
+            # Descarta alucinaciones típicas de Whisper en silencios o ruido de fondo.
+            if no_speech_prob > 0.85 and avg_logprob < -1.0:
+                continue
 
             # Convertimos el logaritmo de probabilidad media (<= 0) en probabilidad [0, 1].
             seg_conf = float(min(1.0, max(0.0, math.exp(max(-10.0, min(0.0, avg_logprob))))))
@@ -366,6 +372,7 @@ class FasterWhisperSTT:
             "language": effective_lang,
             "beam_size": self.beam_size,
             "best_of": self.beam_size,
+            "temperature": 0.0,  # Evita reintentos multi-temperatura (0.2..1.0) sobre acentos L2.
             "vad_filter": False,  # El filtrado VAD ya lo realizó `VoiceActivityDetector`.
             "condition_on_previous_text": False,  # Evita bucles repetitivos en frases cortas L2.
         }

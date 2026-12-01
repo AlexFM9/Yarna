@@ -23,7 +23,10 @@ from src.core import (
     build_system_prompt,
     get_reengagement_prompt,
 )
-from src.core.orchestrator import CONTINGENCY_ORAL_RESPONSE
+from src.core.orchestrator import (
+    CONTINGENCY_ORAL_RESPONSE,
+    _extract_complete_json_string_field,
+)
 
 
 # --- 1. Schemas ---
@@ -283,4 +286,39 @@ def test_orchestrator_cleans_empty_non_ok_visual_card() -> None:
     with patch.object(orch, "_call_llm", return_value=empty_non_ok):
         resp = orch.process_turn("Sounds good", profile)
 
+    assert resp.visual_card == VisualCard()
+
+
+def test_extract_complete_json_string_field_and_streaming_callback() -> None:
+    assert _extract_complete_json_string_field('{"reply":"Incomplete text', "reply") is None
+    assert (
+        _extract_complete_json_string_field(
+            '{"reply":"Oh, \\"hi\\"!","category":"ok"}', "reply"
+        )
+        == 'Oh, "hi"!'
+    )
+
+    orch = CognitiveOrchestrator(Settings(llm_provider="ollama"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+    chunks = [
+        {"message": {"content": '{"reply":"What kind'}},
+        {"message": {"content": ' of coffee?","category"'}},
+        {"message": {"content": ':"ok","correction":"","explanation":""}'}},
+    ]
+    received: list[tuple[str, float]] = []
+
+    class FakeClient:
+        def chat(self, **kwargs: object):
+            assert kwargs.get("stream") is True
+            return iter(chunks)
+
+    with patch.object(orch, "_get_client", return_value=FakeClient()):
+        resp = orch.process_turn(
+            "I would like a coffee",
+            profile,
+            on_oral_ready=lambda text, rate: received.append((text, rate)),
+        )
+
+    assert received == [("What kind of coffee?", 0.8)]
+    assert resp.oral_response == "What kind of coffee?"
     assert resp.visual_card == VisualCard()

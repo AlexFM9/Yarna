@@ -31,7 +31,7 @@ _ensure_gradio_stub()
 
 from src.audio.tts import PiperTTSEngine  # noqa: E402
 from src.audio.vad import VoiceActivityDetector  # noqa: E402
-from src.config import SAMPLE_RATE  # noqa: E402
+from src.config import LEVEL_PARAMS, SAMPLE_RATE  # noqa: E402
 from src.core.schemas import (  # noqa: E402
     CEFRLevel,
     CorrectionCategory,
@@ -214,12 +214,14 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
             ui_app._run_pipeline_turn = orig_runner
 
     def test_check_silence_timeout_sends_once_and_stops_spam(self) -> None:
-        """Verifica que el tutor envía 1 único reenganche y no spamea en ticks sucesivos."""
+        """Verifica que el tutor envía 1 único reenganche tras el umbral (>1 min) y no spamea."""
         session = self._build_session_with_strict_fsm()
         ui_app._safe_fsm_transition(session.fsm, "start_session")
         chat = session.active_chat
         assert chat is not None
-        session.last_activity_ts = time.monotonic() - 30.0
+        timeout = float(LEVEL_PARAMS[chat.profile.level.value]["silence_timeout_sec"])
+        self.assertGreaterEqual(timeout, 60.0)
+        session.last_activity_ts = time.monotonic() - (timeout + 5.0)
 
         res1 = ui_app.check_silence_timeout(session)
         self.assertTrue(chat.reengagement_sent)
@@ -334,9 +336,16 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
 
         # En LISTENING y sin reenganche debe activarse con timeout + 0.35 s
         ui_app._safe_fsm_transition(session.fsm, "start_session")
+        expected_timeout = float(LEVEL_PARAMS["A2"]["silence_timeout_sec"]) + 0.35
         active_listen, value_listen = _timer_props(ui_app._sync_silence_timer(session))
         self.assertTrue(active_listen)
-        self.assertAlmostEqual(float(value_listen), 10.35, places=2)
+        self.assertAlmostEqual(float(value_listen), expected_timeout, places=2)
+
+        # Al pulsar Grabar, _on_recording_start pausa el timer para no interrumpir al alumno
+        rec_status, rec_timer = ui_app._on_recording_start(session)
+        self.assertIn("Grabando", rec_status)
+        active_rec, _ = _timer_props(rec_timer)
+        self.assertFalse(active_rec)
 
         # Tras enviar el único reenganche, el timer queda apagado
         chat.reengagement_sent = True
@@ -353,6 +362,41 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
         if importlib.util.find_spec("gradio") is not None:
             demo = ui_app.build_app()
             self.assertIsNotNone(demo)
+
+    def test_run_pipeline_turn_overlaps_tts_via_on_oral_ready_once(self) -> None:
+        """Si on_oral_ready dispara TTS temprano, _run_pipeline_turn no vuelve a sintetizar."""
+        session = self._build_session_with_strict_fsm()
+        chat = session.active_chat
+        assert chat is not None
+
+        tts_calls: list[tuple[str, float]] = []
+
+        def fake_process_turn(text: str, profile: SessionProfile, on_oral_ready=None) -> TutorResponse:
+            if on_oral_ready is not None:
+                on_oral_ready("Sure, coming right up!", 0.80)
+            return TutorResponse(
+                transcript=text,
+                oral_response="Sure, coming right up!",
+                visual_card=VisualCard(),
+                prosody_flags=ProsodyFlags(rate=0.80, pitch=0.0),
+            )
+
+        def fake_synthesize(text: str, rate: float = 1.0) -> tuple[int, np.ndarray]:
+            tts_calls.append((text, rate))
+            return SAMPLE_RATE, np.ones(800, dtype=np.float32) * 0.1
+
+        session.vad = VoiceActivityDetector(sample_rate=SAMPLE_RATE, use_silero=False)
+        session.stt = SimpleNamespace(transcribe=lambda audio, sample_rate=SAMPLE_RATE, initial_prompt=None: {"text": "Coffee please"})
+        session.orchestrator = SimpleNamespace(process_turn=fake_process_turn)
+        session.tts = SimpleNamespace(synthesize=fake_synthesize)
+
+        speech = (0.3 * np.sin(2.0 * np.pi * 300.0 * np.linspace(0.0, 0.4, int(0.4 * SAMPLE_RATE)))).astype(
+            np.float32
+        )
+        resp, tts_audio = ui_app._run_pipeline_turn(session, chat, speech)
+        self.assertEqual(resp.oral_response, "Sure, coming right up!")
+        self.assertIsNotNone(tts_audio)
+        self.assertEqual(tts_calls, [("Sure, coming right up!", 0.80)])
 
 
 if __name__ == "__main__":

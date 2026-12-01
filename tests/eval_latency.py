@@ -19,6 +19,25 @@ from src.core.schemas import (
 )
 
 
+DEFAULT_UTTERANCE_TEXT = "I would like a coffee please."
+
+# Etapas que han caído en respaldo simulado (su latencia NO es real): {etapa: motivo}.
+FALLBACK_REASONS: dict[str, str] = {}
+
+
+def _is_contingency(resp: TutorResponse) -> bool:
+    try:
+        from src.core.orchestrator import CONTINGENCY_ORAL_RESPONSE
+
+        return resp.oral_response == CONTINGENCY_ORAL_RESPONSE
+    except ImportError:
+        return False
+
+
+def _mark_fallback(stage: str, reason: object) -> None:
+    FALLBACK_REASONS.setdefault(stage, f"{type(reason).__name__}: {reason}")
+
+
 def _build_synthetic_utterance(duration_sec: float = 2.5) -> np.ndarray:
     """Genera una señal PCM 16 kHz float32 sintética para benchmark."""
     num_samples = int(SAMPLE_RATE * duration_sec)
@@ -49,7 +68,8 @@ def _load_pipeline_stages() -> tuple[
             vad_obj = VoiceActivityDetector(sample_rate=SAMPLE_RATE)
         except TypeError:
             vad_obj = VoiceActivityDetector()
-    except Exception:
+    except Exception as exc:
+        _mark_fallback("VAD", exc)
         vad_obj = None
 
     def vad_fn(audio: np.ndarray) -> object:
@@ -58,8 +78,8 @@ def _load_pipeline_stages() -> tuple[
                 if hasattr(vad_obj, "extract_speech_segment"):
                     return vad_obj.extract_speech_segment(audio, level="A2")
                 return vad_obj.process_chunk(audio, level="A2")
-            except (NotImplementedError, TypeError):
-                pass
+            except (NotImplementedError, TypeError) as exc:
+                _mark_fallback("VAD", exc)
         return float(np.mean(np.abs(audio)))
 
     # 2. STT
@@ -74,17 +94,21 @@ def _load_pipeline_stages() -> tuple[
             )
         except TypeError:
             stt_obj = FasterWhisperSTT()
-    except Exception:
+    except Exception as exc:
+        _mark_fallback("STT", exc)
         stt_obj = None
 
     def stt_fn(audio: np.ndarray) -> str:
         if stt_obj is not None:
             try:
                 res = stt_obj.transcribe(audio)
-                return res["text"] if isinstance(res, dict) else str(res)
-            except (NotImplementedError, TypeError, ImportError, RuntimeError):
-                pass
-        return "I would like a coffee please."
+                text = res["text"] if isinstance(res, dict) else str(res)
+                # El tono sintético no contiene voz: sin texto el orquestador omite el LLM
+                # y la latencia LLM saldría ~0. Se usa una frase fija para medir el LLM real.
+                return text if text.strip() else DEFAULT_UTTERANCE_TEXT
+            except (NotImplementedError, TypeError, ImportError, RuntimeError) as exc:
+                _mark_fallback("STT", exc)
+        return DEFAULT_UTTERANCE_TEXT
 
     # 3. Orchestrator (LLM)
     orch_obj = None
@@ -95,15 +119,25 @@ def _load_pipeline_stages() -> tuple[
             orch_obj = CognitiveOrchestrator(settings=settings)
         except TypeError:
             orch_obj = CognitiveOrchestrator()
-    except Exception:
+    except Exception as exc:
+        _mark_fallback("LLM", exc)
         orch_obj = None
 
     def llm_fn(text: str, profile: SessionProfile) -> TutorResponse:
         if orch_obj is not None:
             try:
-                return orch_obj.process_turn(text, profile)
-            except (NotImplementedError, TypeError):
-                pass
+                resp = orch_obj.process_turn(text, profile)
+                if _is_contingency(resp):
+                    _mark_fallback(
+                        "LLM",
+                        "el orquestador devolvió la respuesta de contingencia "
+                        "(¿Ollama no responde / modelo no cargado?)",
+                    )
+                return resp
+            except (NotImplementedError, TypeError) as exc:
+                _mark_fallback("LLM", exc)
+        else:
+            _mark_fallback("LLM", "orquestador no disponible")
         return TutorResponse(
             transcript=text,
             oral_response="Sure, coming right up! Would you like milk with that?",
@@ -120,7 +154,8 @@ def _load_pipeline_stages() -> tuple[
             tts_obj = PiperTTSEngine(settings=settings)
         except TypeError:
             tts_obj = PiperTTSEngine()
-    except Exception:
+    except Exception as exc:
+        _mark_fallback("TTS", exc)
         tts_obj = None
 
     def tts_fn(text: str, rate: float) -> np.ndarray:
@@ -130,17 +165,25 @@ def _load_pipeline_stages() -> tuple[
                 if isinstance(res, tuple) and len(res) == 2:
                     return res[1]
                 return res
-            except (NotImplementedError, TypeError):
-                pass
+            except (NotImplementedError, TypeError) as exc:
+                _mark_fallback("TTS", exc)
+        else:
+            _mark_fallback("TTS", "motor TTS no disponible")
         return np.zeros(int(SAMPLE_RATE * 1.2), dtype=np.float32)
 
     return vad_fn, stt_fn, llm_fn, tts_fn
 
 
 def run_latency_profile(
-    num_turns: int = 20, audio_duration_sec: float = 2.5
+    num_turns: int = 20,
+    audio_duration_sec: float = 2.5,
+    warmup_turns: int = 2,
 ) -> dict[str, float]:
-    """Mide T_VAD + T_STT + T_LLM + T_TTS, RTF y percentil p95 (< 1.8 s)."""
+    """Mide T_VAD + T_STT + T_LLM + T_TTS, RTF y p95 (< 1.8 s) en caliente.
+
+    Antes de medir se ejecutan `warmup_turns` turnos completos descartados (carga de modelos,
+    compilación de la gramática JSON, primera síntesis). Después se miden `num_turns` turnos.
+    """
     vad_fn, stt_fn, llm_fn, tts_fn = _load_pipeline_stages()
     profile = SessionProfile(
         level=CEFRLevel.A2,
@@ -148,6 +191,15 @@ def run_latency_profile(
         scenario="Pedir en una cafetería",
     )
     sample_audio = _build_synthetic_utterance(duration_sec=audio_duration_sec)
+
+    # Calentamiento previo: turnos completos NO incluidos en las métricas.
+    warmup_start = time.perf_counter()
+    for _ in range(max(0, warmup_turns)):
+        _ = vad_fn(sample_audio)
+        warm_text = stt_fn(sample_audio)
+        warm_resp = llm_fn(warm_text, profile)
+        _ = tts_fn(warm_resp.oral_response, warm_resp.prosody_flags.rate)
+    warmup_sec = time.perf_counter() - warmup_start
 
     vad_times: list[float] = []
     stt_times: list[float] = []
@@ -185,6 +237,8 @@ def run_latency_profile(
 
     return {
         "num_turns": float(num_turns),
+        "warmup_turns": float(max(0, warmup_turns)),
+        "warmup_sec": round(warmup_sec, 4),
         "mean_t_vad_sec": round(mean_vad, 4),
         "mean_t_stt_sec": round(mean_stt, 4),
         "mean_t_llm_sec": round(mean_llm, 4),
@@ -202,3 +256,8 @@ if __name__ == "__main__":
     print("=== Perfilado de Latencia YARNA ===")
     for key, value in results.items():
         print(f"  {key}: {value}")
+    if FALLBACK_REASONS:
+        print("\n[AVISO] Etapas con respaldo simulado (su tiempo NO es real):")
+        for stage, reason in FALLBACK_REASONS.items():
+            print(f"  - {stage}: {reason}")
+        print("  => Los resultados anteriores NO validan p95 < 1.8 s.")

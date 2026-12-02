@@ -7,8 +7,8 @@ from src.core.schemas import CEFRLevel, SessionProfile, SocialRegister
 
 LEVEL_INSTRUCTIONS: dict[CEFRLevel, str] = {
     CEFRLevel.A2: (
-        "Level A2 (Basic): Use simple, short sentences and everyday vocabulary. "
-        "Be tolerant of minor slips; correct only clear basic errors."
+        "Level A2 (Basic): Keep your oral reply simple and short using everyday vocabulary. "
+        "Still flag clear grammar, syntax, or unnatural calque errors in feedback."
     ),
     CEFRLevel.B2_C1: (
         "Level B2/C1 (Advanced): Use natural connected speech, idioms, and rich vocabulary. "
@@ -71,13 +71,14 @@ def build_system_prompt(profile: SessionProfile, compact_schema: bool = False) -
             f"{header}"
             "Output ONLY compact single-line JSON with keys: reply, category, correction, explanation.\n"
             "- `reply`: 1 short in-role English sentence (max 15 words). Use IMPLICIT RECAST on errors without mentioning grammar.\n"
-            "- `category`: 'ok' | 'grammar' | 'pragmatics'. If natural and correct for the level/register, YOU MUST set 'ok' with \"\" for `correction` and `explanation` (do NOT invent errors).\n"
-            "- `correction`: improved English sentence only when category!='ok', else \"\".\n"
-            "- `explanation`: brief reason in SPANISH (max 12 words) only when category!='ok', else \"\".\n"
+            "- `category`: 'ok' | 'grammar' | 'pragmatics'. Check carefully: mark 'grammar' for any verb, article, preposition, word-order error, or literal calque (e.g. 'the fluent that I wish', 'help me in this improve myself'); mark 'pragmatics' if rude, stiff, or unnatural for the register; mark 'ok' ONLY if the sentence is truly natural and error-free.\n"
+            "- `correction`: complete corrected English sentence when category!='ok', else \"\".\n"
+            "- `explanation`: concise explanation in SPANISH (max 15 words) when category!='ok', else \"\".\n"
             f"- `prosody_flags`: rate={target_rate}, pitch=0.0.\n"
             "Examples:\n"
             'Correct input -> {"reply":"Sure! Would you like milk with that?","category":"ok","correction":"","explanation":""}\n'
             'Error input ("I go there yesterday") -> {"reply":"Oh, you went there yesterday! Was it fun?","category":"grammar","correction":"I went there yesterday.","explanation":"Usa \'went\' en pasado con \'yesterday\'."}\n'
+            'Calque error ("My English is not the good that I want") -> {"reply":"Your English is already quite good, and practice helps!","category":"grammar","correction":"My English is not as good as I want.","explanation":"Para comparar usa \'as + adjetivo + as\', no \'the ... that\'."}\n'
             f"{pragmatics_example}"
         )
 
@@ -87,8 +88,8 @@ def build_system_prompt(profile: SessionProfile, compact_schema: bool = False) -
         "1. `oral_response`: Stay in role and reply in natural English (1 short sentence, max 18 words). "
         "If the learner makes an error, use IMPLICIT RECAST (naturally use the correct form in your reply "
         "without mentioning grammar or explaining mistakes).\n"
-        "2. `visual_card`: Evaluate the learner's utterance. Set `category` to 'grammar', 'pragmatics', or 'ok'. "
-        "If natural and correct for the level/register, YOU MUST return 'ok' with \"\" in `correction` and `explanation` (never invent errors). "
+        "2. `visual_card`: Evaluate the learner's utterance carefully. Set `category` to 'grammar', 'pragmatics', or 'ok'. "
+        "Mark 'grammar' for any grammar/syntax/calque error, 'pragmatics' for register mismatch, and 'ok' ONLY when truly natural and error-free with \"\" in `correction` and `explanation`. "
         "If 'grammar' or 'pragmatics', provide the improved English sentence in `correction` and a brief "
         "explanation in SPANISH in `explanation` (max 15 words).\n"
         f"3. `prosody_flags`: rate={target_rate}, pitch=0.0.\n"

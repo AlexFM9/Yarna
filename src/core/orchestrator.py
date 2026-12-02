@@ -197,7 +197,7 @@ class CognitiveOrchestrator:
         if self._provider == "ollama":
             ollama_options = {
                 "num_ctx": 1024,
-                "num_predict": 140,
+                "num_predict": 180,
                 "temperature": 0.25,
                 "repeat_penalty": 1.15,
             }

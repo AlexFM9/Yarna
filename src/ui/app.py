@@ -659,33 +659,39 @@ def _render_chat_window(chat: ChatThread | None) -> str:
 
 
 def _render_error_cards(chat: ChatThread | None) -> str:
-    """Genera las tarjetas visuales acumuladas a partir de los errores subrayados del chat."""
-    if chat is None or not chat.error_cards:
+    """Genera las tarjetas visuales solo para errores gramaticales o avisos pragmáticos."""
+    warning_cards = (
+        [
+            (idx, orig, card)
+            for idx, orig, card in chat.error_cards
+            if card.category != CorrectionCategory.OK
+        ]
+        if chat is not None
+        else []
+    )
+    if not warning_cards:
         return (
             "<div class='error-cards-feed'>"
             "<div style='color:var(--wa-text-muted); padding:16px; text-align:center;'>"
-            "Las partes subrayadas en tus mensajes generarán aquí sus tarjetas de corrección."
+            "Aquí aparecerán solo las tarjetas de corrección o avisos cuando haya algo que mejorar."
             "</div></div>"
         )
 
     cards_html: list[str] = ["<div class='error-cards-feed'>"]
-    for idx, original_text, card in reversed(chat.error_cards):
+    for idx, original_text, card in reversed(warning_cards):
         if card.category == CorrectionCategory.GRAMMAR:
             kind_cls = "grammar"
             badge = f"🟠 Tarjeta #{idx} · Gramática"
-        elif card.category == CorrectionCategory.PRAGMATICS:
+        else:
             kind_cls = "pragmatics"
             badge = f"🟣 Tarjeta #{idx} · Pragmática / Registro"
-        else:
-            kind_cls = "ok"
-            badge = f"✅ Tarjeta #{idx} · Adecuado"
 
         fix_html = (
             f"<div class='err-card-fix'>✨ {html.escape(card.correction)}</div>"
             if card.correction
             else ""
         )
-        exp_text = card.explanation or "Expresión correcta para el contexto."
+        exp_text = card.explanation or "Conviene revisar esta expresión."
 
         cards_html.append(
             f"<div class='err-card {kind_cls}'>"
@@ -1300,8 +1306,12 @@ def process_turn_handler(
     now_str = time.strftime("%H:%M")
 
     if tutor_response.transcript.strip():
-        card_idx = len(chat.error_cards) + 1
-        chat.error_cards.append((card_idx, tutor_response.transcript, tutor_response.visual_card))
+        card_idx: int | None = None
+        if tutor_response.visual_card.category != CorrectionCategory.OK:
+            card_idx = len(chat.error_cards) + 1
+            chat.error_cards.append(
+                (card_idx, tutor_response.transcript, tutor_response.visual_card)
+            )
         chat.messages.append(
             ChatMessage(
                 sender="user",

@@ -24,6 +24,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import site
 import sys
 from typing import Any
@@ -39,6 +40,16 @@ logger = logging.getLogger(__name__)
 # Tamaños de Whisper oficiales que disponen de variante específica solo en inglés (`.en`).
 _ENGLISH_ONLY_SIZES: frozenset[str] = frozenset({"tiny", "base", "small", "medium"})
 _DEFAULT_INITIAL_PROMPT = "Natural English conversation between a learner and a tutor."
+_SILENCE_HALLUCINATIONS: frozenset[str] = frozenset(
+    {
+        "thanks for watching",
+        "thank you for watching",
+        "thanks for listening",
+        "thank you for listening",
+        "like and subscribe",
+        "please subscribe",
+    }
+)
 _DLL_DIR_HANDLES: list[Any] = []
 
 
@@ -331,6 +342,9 @@ class FasterWhisperSTT:
 
             # Descarta alucinaciones típicas de Whisper en silencios o ruido de fondo.
             if no_speech_prob > 0.85 and avg_logprob < -1.0:
+                continue
+            normalized_piece = re.sub(r"[^\w\s]", "", text_piece.lower()).strip()
+            if normalized_piece in _SILENCE_HALLUCINATIONS:
                 continue
 
             # Convertimos el logaritmo de probabilidad media (<= 0) en probabilidad [0, 1].

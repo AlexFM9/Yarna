@@ -415,6 +415,75 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
             self.assertEqual(len(tts_blocks), 1)
             self.assertTrue(getattr(tts_blocks[0], "autoplay", False))
 
+    def test_error_cards_only_show_warnings_not_ok_turns(self) -> None:
+        """El panel derecho solo acumula y muestra tarjetas de error o aviso, nunca turnos OK."""
+        session = self._build_session_with_strict_fsm()
+        ui_app._safe_fsm_transition(session.fsm, "start_session")
+        chat = session.active_chat
+        assert chat is not None
+        sample_pcm = (
+            SAMPLE_RATE,
+            (0.2 * np.sin(2.0 * np.pi * 220.0 * np.linspace(0, 0.3, int(0.3 * SAMPLE_RATE)))).astype(
+                np.float32
+            ),
+        )
+
+        turns = [
+            TutorResponse(
+                transcript="Hello, I would like a coffee.",
+                oral_response="Sure, what size?",
+                visual_card=VisualCard(category=CorrectionCategory.OK),
+                prosody_flags=ProsodyFlags(rate=0.8),
+            ),
+            TutorResponse(
+                transcript="Yesterday I go there.",
+                oral_response="You went there yesterday!",
+                visual_card=VisualCard(
+                    correction="Yesterday I went there.",
+                    category=CorrectionCategory.GRAMMAR,
+                    explanation="Usa 'went' en pasado.",
+                ),
+                prosody_flags=ProsodyFlags(rate=0.8),
+            ),
+            TutorResponse(
+                transcript="Give me the menu now.",
+                oral_response="Of course, here you go.",
+                visual_card=VisualCard(
+                    correction="Could I have the menu, please?",
+                    category=CorrectionCategory.PRAGMATICS,
+                    explanation="Suaviza la petición.",
+                ),
+                prosody_flags=ProsodyFlags(rate=0.8),
+            ),
+        ]
+
+        orig_runner = ui_app._run_pipeline_turn
+        try:
+            idx = {"i": 0}
+
+            def _fake_turn(sess, ch, aud):
+                resp = turns[idx["i"]]
+                idx["i"] += 1
+                return resp, None
+
+            ui_app._run_pipeline_turn = _fake_turn
+
+            res_ok = ui_app.process_turn_handler(sample_pcm, session)
+            self.assertEqual(len(chat.error_cards), 0)
+            self.assertNotIn("ADECUADO", res_ok[4])
+
+            res_grammar = ui_app.process_turn_handler(sample_pcm, session)
+            self.assertEqual(len(chat.error_cards), 1)
+            self.assertIn("Tarjeta #1", res_grammar[4])
+            self.assertNotIn("ADECUADO", res_grammar[4])
+
+            res_prag = ui_app.process_turn_handler(sample_pcm, session)
+            self.assertEqual(len(chat.error_cards), 2)
+            self.assertIn("Tarjeta #2", res_prag[4])
+            self.assertNotIn("ADECUADO", res_prag[4])
+        finally:
+            ui_app._run_pipeline_turn = orig_runner
+
 
 if __name__ == "__main__":
     unittest.main()

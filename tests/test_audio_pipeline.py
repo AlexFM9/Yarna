@@ -194,7 +194,14 @@ class TestFasterWhisperSTT(unittest.TestCase):
                         end=1.0,
                         avg_logprob=-1.5,
                         no_speech_prob=0.95,
-                    )
+                    ),
+                    SimpleNamespace(
+                        text="Thanks for watching.",
+                        start=1.0,
+                        end=1.8,
+                        avg_logprob=-0.4,
+                        no_speech_prob=0.2,
+                    ),
                 ]
                 return iter(segs), None
 

@@ -399,11 +399,13 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
         self.assertEqual(tts_calls, [("Sure, coming right up!", 0.80)])
 
     def test_light_theme_init_and_native_tts_autoplay_config(self) -> None:
-        """Verifica sincronización inicial en modo claro y autoplay nativo sin waveform en TTS."""
+        """Verifica modo claro inicial, autoplay nativo TTS y CSS de botones acotado."""
         self.assertIn("classList.remove('dark')", ui_app.INIT_THEME_JS)
         self.assertIn("☀️ Claro", ui_app.INIT_THEME_JS)
         self.assertIn("yarna-tts-audio", ui_app.AUTOPLAY_TTS_JS)
         self.assertIn(".play()", ui_app.AUTOPLAY_TTS_JS)
+        self.assertNotIn(".gradio-container button", ui_app.CUSTOM_CSS)
+        self.assertIn(".wa-action-btn", ui_app.CUSTOM_CSS)
 
         if importlib.util.find_spec("gradio") is not None:
             demo = ui_app.build_app()

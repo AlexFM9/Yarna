@@ -93,7 +93,8 @@ CUSTOM_CSS = """
 .gradio-container .gr-column {
     min-width: 0 !important;
 }
-.gradio-container button {
+.wa-action-btn,
+.wa-action-btn button {
     width: 100% !important;
     max-width: 100% !important;
     white-space: nowrap !important;
@@ -1573,6 +1574,7 @@ def build_app() -> gr.Blocks:
                 "🚀 Empezar Chat",
                 variant="primary",
                 size="lg",
+                elem_classes=["wa-action-btn"],
             )
 
         # =====================================================================
@@ -1585,6 +1587,7 @@ def build_app() -> gr.Blocks:
                     "➕ Otro Chat",
                     variant="primary",
                     size="md",
+                    elem_classes=["wa-action-btn"],
                 )
                 gr.Markdown("### 📁 Carpetas y Chats")
                 folder_filter_dd = gr.Dropdown(
@@ -1613,8 +1616,20 @@ def build_app() -> gr.Blocks:
                     elem_classes=["no-flicker-html"],
                 )
                 with gr.Row():
-                    resume_btn = gr.Button("▶ Escuchar", variant="primary", size="sm", scale=1)
-                    stop_btn = gr.Button("⏹ Pausar", variant="stop", size="sm", scale=1)
+                    resume_btn = gr.Button(
+                        "▶ Escuchar",
+                        variant="primary",
+                        size="sm",
+                        scale=1,
+                        elem_classes=["wa-action-btn"],
+                    )
+                    stop_btn = gr.Button(
+                        "⏹ Pausar",
+                        variant="stop",
+                        size="sm",
+                        scale=1,
+                        elem_classes=["wa-action-btn"],
+                    )
 
                 chat_window = gr.HTML(
                     value=_render_chat_window(None),
@@ -1636,6 +1651,7 @@ def build_app() -> gr.Blocks:
                     size="md",
                     visible=False,
                     interactive=True,
+                    elem_classes=["wa-action-btn"],
                 )
 
                 waveform_opts_cls = getattr(gr, "WaveformOptions", None)

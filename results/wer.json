@@ -1,0 +1,32 @@
+[
+  {
+    "model": "tiny.en",
+    "device": "cpu",
+    "num_samples": 40,
+    "wer": 0.2448,
+    "cer": 0.1334,
+    "mean_latency_ms": 768.84,
+    "p95_latency_ms": 393.8,
+    "rtf": 0.1912
+  },
+  {
+    "model": "base.en",
+    "device": "cpu",
+    "num_samples": 40,
+    "wer": 0.2109,
+    "cer": 0.1179,
+    "mean_latency_ms": 691.94,
+    "p95_latency_ms": 708.88,
+    "rtf": 0.1721
+  },
+  {
+    "model": "small.en",
+    "device": "cpu",
+    "num_samples": 40,
+    "wer": 0.151,
+    "cer": 0.0838,
+    "mean_latency_ms": 4476.3,
+    "p95_latency_ms": 2120.09,
+    "rtf": 1.1132
+  }
+]

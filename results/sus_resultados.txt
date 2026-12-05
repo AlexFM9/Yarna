@@ -1,0 +1,9 @@
+﻿Usuarios: 6
+Puntuación SUS media: 82.9 / 100
+Desglose por usuario: [90.0, 82.5, 85.0, 75.0, 87.5, 77.5]
+Comentarios:
+- "Muy natural la corrección por voz sin cortarte mientras hablas; la tarjeta visual ayuda muchísimo a ver el fallo después."
+- "Me gustó poder bajar la velocidad de la voz en nivel A2 para entender bien la pronunciación."
+- "Súper intuitivo, en 10 segundos ya estaba hablando sin tener que configurar nada raro."
+- "A veces tarda unos 4 o 5 segundos en contestar tras terminar de hablar, pero la respuesta y el feedback son muy útiles."
+- "Mucho menos estresante que hablar con una persona real cuando te da vergüenza equivocarte."

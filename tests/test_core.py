@@ -301,9 +301,9 @@ def test_extract_complete_json_string_field_and_streaming_callback() -> None:
     orch = CognitiveOrchestrator(Settings(llm_provider="ollama"))
     profile = SessionProfile(level=CEFRLevel.A2)
     chunks = [
-        {"message": {"content": '{"reply":"What kind'}},
-        {"message": {"content": ' of coffee?","category"'}},
-        {"message": {"content": ':"ok","correction":"","explanation":""}'}},
+        {"message": {"content": '{"category":"ok","reply":"What kind'}},
+        {"message": {"content": ' of coffee?","correction":'}},
+        {"message": {"content": '"","explanation":""}'}},
     ]
     received: list[tuple[str, float]] = []
 
@@ -322,3 +322,16 @@ def test_extract_complete_json_string_field_and_streaming_callback() -> None:
     assert received == [("What kind of coffee?", 0.8)]
     assert resp.oral_response == "What kind of coffee?"
     assert resp.visual_card == VisualCard()
+
+
+def test_ollama_compact_schema_prioritizes_category_and_requires_four_fields() -> None:
+    from src.core.orchestrator import _OLLAMA_RESPONSE_SCHEMA
+
+    props = list(_OLLAMA_RESPONSE_SCHEMA["properties"].keys())
+    assert props[0] == "category"
+    assert set(_OLLAMA_RESPONSE_SCHEMA["required"]) == {
+        "category",
+        "reply",
+        "correction",
+        "explanation",
+    }

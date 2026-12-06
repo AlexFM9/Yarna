@@ -244,6 +244,9 @@ CUSTOM_CSS = """
     border-radius: 10px;
     font-weight: 600;
     font-size: 0.84rem;
+    line-height: 1.35;
+    min-height: 40px;
+    box-sizing: border-box;
     border: 1px solid var(--wa-border);
     background: var(--wa-panel-bg);
     color: var(--wa-text-main);
@@ -256,6 +259,10 @@ CUSTOM_CSS = """
 .status-pill span {
     overflow: hidden;
     text-overflow: ellipsis;
+}
+@keyframes yarnaPulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.72; }
 }
 .status-listening {
     background: #ecfdf5;
@@ -270,6 +277,7 @@ CUSTOM_CSS = """
     background: #fffbeb;
     border-color: #f59e0b;
     color: #92400e;
+    animation: yarnaPulse 1.4s ease-in-out infinite;
 }
 .dark .status-processing {
     background: rgba(146, 64, 14, 0.35);
@@ -351,7 +359,11 @@ CUSTOM_CSS = """
 }
 .no-flicker-html .generating,
 .no-flicker-html .progress-bar-wrap,
-.no-flicker-html .eta-bar {
+.no-flicker-html .eta-bar,
+.no-flicker-html .meta-text,
+.no-flicker-html .meta-text-center,
+.no-flicker-html .progress-text,
+.no-flicker-html .wrap.default {
     display: none !important;
     animation: none !important;
     border: none !important;
@@ -1230,6 +1242,62 @@ def switch_chat_handler(selected_chat_id: str, session: UISessionState):
     )
 
 
+def delete_active_chat_handler(session: UISessionState):
+    """Elimina la conversación activa y cambia a otra o vuelve a la pantalla inicial."""
+    active_id = session.active_chat_id
+    if not active_id or active_id not in session.chats:
+        return tuple(_skip() for _ in range(12))
+
+    session.chats.pop(active_id, None)
+
+    if session.chats:
+        choices = session.chat_choices()
+        if not choices:
+            session.selected_folder_filter = "Todas"
+            choices = session.chat_choices()
+        next_id = choices[0][1]
+        session.active_chat_id = next_id
+        next_chat = session.chats[next_id]
+        next_chat.reengagement_sent = False
+        _sync_orchestrator_history(session, next_chat)
+        state = _safe_fsm_transition(session.fsm, "start_session")
+        session.last_activity_ts = time.monotonic()
+        timeout = LEVEL_PARAMS[next_chat.profile.level.value]["silence_timeout_sec"]
+        return (
+            session,
+            gr.update(visible=False),
+            gr.update(visible=True),
+            gr.update(choices=session.folder_filter_choices(), value=session.selected_folder_filter),
+            gr.update(choices=choices, value=next_id),
+            gr.update(choices=session.folders, value=next_chat.folder),
+            _render_status_badge(state, f"{next_chat.title} · Nivel {next_chat.profile.level.value} · {timeout}s"),
+            _render_chat_window(next_chat),
+            _render_error_cards(next_chat),
+            gr.update(value=None, interactive=True),
+            gr.update(interactive=True),
+            gr.update(value=None),
+        )
+
+    session.active_chat_id = None
+    session.selected_folder_filter = "Todas"
+    _reset_orchestrator_history(session)
+    state = _safe_fsm_transition(session.fsm, "stop_session")
+    return (
+        session,
+        gr.update(visible=True),
+        gr.update(visible=False),
+        gr.update(choices=session.folder_filter_choices(), value="Todas"),
+        gr.update(choices=[], value=None),
+        gr.update(choices=session.folders, value=session.folders[0]),
+        _render_status_badge(state),
+        _render_chat_window(None),
+        _render_error_cards(None),
+        gr.update(value=None, interactive=False),
+        gr.update(interactive=False),
+        gr.update(value=None),
+    )
+
+
 def stop_session_handler(session: UISessionState):
     """Pausa la escucha activa en el chat actual."""
     state = _safe_fsm_transition(session.fsm, "stop_session")
@@ -1350,6 +1418,401 @@ def process_turn_handler(
         gr.update(choices=session.chat_choices(), value=chat.chat_id),
         mic_update,
     )
+
+
+def _normalize_tts_result(tts_result: Any) -> tuple[int, np.ndarray] | None:
+    """Convierte el resultado de `tts.synthesize(...)` en `(sample_rate, pcm)` válido o `None`."""
+    if tts_result is None:
+        return None
+    if isinstance(tts_result, tuple) and len(tts_result) == 2:
+        sr, pcm = int(tts_result[0]), tts_result[1]
+    else:
+        sr, pcm = SAMPLE_RATE, tts_result
+    if pcm is None or len(pcm) == 0:
+        return None
+    return sr, np.asarray(pcm)
+
+
+def _store_turn_messages(
+    chat: ChatThread,
+    tutor_response: TutorResponse,
+    now_str: str,
+    provisional_user_added: bool,
+) -> None:
+    """Registra o actualiza las burbujas del usuario y tutor junto a la tarjeta visual."""
+    card_idx: int | None = None
+    has_user = bool(tutor_response.transcript.strip())
+    if has_user and tutor_response.visual_card.category != CorrectionCategory.OK:
+        card_idx = len(chat.error_cards) + 1
+        chat.error_cards.append(
+            (card_idx, tutor_response.transcript, tutor_response.visual_card)
+        )
+
+    if provisional_user_added:
+        if has_user and len(chat.messages) >= 2 and chat.messages[-2].sender == "user":
+            chat.messages[-2] = ChatMessage(
+                sender="user",
+                text=tutor_response.transcript,
+                timestamp=chat.messages[-2].timestamp,
+                card=tutor_response.visual_card,
+                card_index=card_idx,
+            )
+        if chat.messages and chat.messages[-1].sender == "tutor":
+            chat.messages[-1] = ChatMessage(
+                sender="tutor",
+                text=tutor_response.oral_response,
+                timestamp=chat.messages[-1].timestamp,
+            )
+        return
+
+    if has_user:
+        chat.messages.append(
+            ChatMessage(
+                sender="user",
+                text=tutor_response.transcript,
+                timestamp=now_str,
+                card=tutor_response.visual_card,
+                card_index=card_idx,
+            )
+        )
+    chat.messages.append(
+        ChatMessage(
+            sender="tutor",
+            text=tutor_response.oral_response,
+            timestamp=now_str,
+        )
+    )
+
+
+def _extract_stt_transcript(
+    session: UISessionState,
+    chat: ChatThread,
+    audio_16k: np.ndarray,
+) -> tuple[str, bool]:
+    """Ejecuta VAD + STT devolviendo `(texto, es_silencio_puro)`."""
+    level_key = chat.profile.level.value
+    if hasattr(session.vad, "extract_speech_segment"):
+        trimmed_audio = session.vad.extract_speech_segment(audio_16k, level=level_key)
+    else:
+        trimmed_audio = session.vad.process_chunk(audio_16k, level=level_key)
+
+    if (
+        trimmed_audio is not None
+        and len(trimmed_audio) == 0
+        and float(np.max(np.abs(audio_16k))) < 5e-4
+    ):
+        return "", True
+
+    audio_for_stt = (
+        trimmed_audio
+        if trimmed_audio is not None and len(trimmed_audio) > 0
+        else audio_16k
+    )
+    stt_prompt = _build_stt_initial_prompt(chat.title)
+    try:
+        stt_result = session.stt.transcribe(
+            audio_for_stt,
+            sample_rate=SAMPLE_RATE,
+            initial_prompt=stt_prompt,
+        )
+    except TypeError:
+        stt_result = session.stt.transcribe(audio_for_stt, sample_rate=SAMPLE_RATE)
+
+    user_text = stt_result["text"] if isinstance(stt_result, dict) else str(stt_result)
+    if not re.sub(r"[^\w]", "", user_text):
+        user_text = ""
+    return user_text, False
+
+
+def stream_turn_handler(
+    audio_input: tuple[int, np.ndarray] | None,
+    session: UISessionState,
+):
+    """Generador unificado en 1 solo evento: evita doble subida y emite TTS antes que la tarjeta."""
+    chat = session.active_chat
+    if chat is None:
+        yield (
+            session,
+            _render_status_badge(SystemState.IDLE, "Crea un chat primero"),
+            None,
+            _render_chat_window(None),
+            _render_error_cards(None),
+            _skip(),
+            gr.update(interactive=False),
+            gr.update(interactive=False),
+            _sync_silence_timer(session),
+        )
+        return
+
+    if _is_locked(session.fsm):
+        yield (
+            session,
+            _render_status_badge(session.fsm.state, "Input Lock activo"),
+            _skip(),
+            _render_chat_window(chat),
+            _render_error_cards(chat),
+            _skip(),
+            gr.update(interactive=False),
+            gr.update(interactive=False),
+            _timer_update(active=False),
+        )
+        return
+
+    audio_16k = _ensure_audio_16k_mono(audio_input)
+    if audio_16k is None:
+        yield (
+            session,
+            _render_status_badge(session.fsm.state, "No se detectó audio"),
+            _skip(),
+            _render_chat_window(chat),
+            _render_error_cards(chat),
+            _skip(),
+            gr.update(interactive=True),
+            _sync_send_btn_state(session),
+            _sync_silence_timer(session),
+        )
+        return
+
+    chat.reengagement_sent = False
+    _safe_fsm_transition(session.fsm, "on_speech_ended")
+
+    # Yield 1 inmediato: feedback visual PROCESANDO y apagado del timer sin re-subir el audio.
+    yield (
+        session,
+        _render_status_badge(SystemState.PROCESSING, "Transcribiendo y pensando..."),
+        _skip(),
+        _skip(),
+        _skip(),
+        _skip(),
+        _skip(),
+        gr.update(interactive=False),
+        _timer_update(active=False),
+    )
+
+    t_turn_start = time.perf_counter()
+    now_str = time.strftime("%H:%M")
+
+    try:
+        _attach_shared_components(session)
+        if None in (session.vad, session.stt, session.orchestrator, session.tts):
+            raise ImportError("Pipeline real no disponible")
+
+        user_text, is_silence = _extract_stt_transcript(session, chat, audio_16k)
+        if is_silence:
+            level_cfg = LEVEL_PARAMS[chat.profile.level.value]
+            silent_resp = TutorResponse(
+                transcript="",
+                oral_response="Sorry, I didn't hear anything. Could you speak a bit closer to the mic?",
+                visual_card=VisualCard(),
+                prosody_flags=ProsodyFlags(rate=level_cfg["speech_rate"], pitch=0.0),
+            )
+            tts_audio = _normalize_tts_result(
+                session.tts.synthesize(silent_resp.oral_response, silent_resp.prosody_flags.rate)
+            )
+            _store_turn_messages(chat, silent_resp, now_str, provisional_user_added=False)
+            session.last_activity_ts = time.monotonic()
+            speaking_state = _safe_fsm_transition(session.fsm, "on_response_ready")
+            if tts_audio is None:
+                final_state = _safe_fsm_transition(session.fsm, "on_playback_finished")
+                yield (
+                    session,
+                    _render_status_badge(final_state, "Tu turno para hablar"),
+                    None,
+                    _render_chat_window(chat),
+                    _render_error_cards(chat),
+                    gr.update(choices=session.chat_choices(), value=chat.chat_id),
+                    gr.update(value=None, interactive=True),
+                    _sync_send_btn_state(session),
+                    _sync_silence_timer(session),
+                )
+            else:
+                yield (
+                    session,
+                    _render_status_badge(speaking_state, "Reproduciendo respuesta"),
+                    _to_int16_audio(tts_audio),
+                    _render_chat_window(chat),
+                    _render_error_cards(chat),
+                    gr.update(choices=session.chat_choices(), value=chat.chat_id),
+                    gr.update(interactive=False),
+                    gr.update(interactive=False),
+                    _timer_update(active=False),
+                )
+            return
+
+        oral_ready_event = threading.Event()
+        tts_future: concurrent.futures.Future[Any] | None = None
+        early_oral: str | None = None
+        early_rate: float | None = None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            def _on_oral_ready(oral_text: str, rate: float) -> None:
+                nonlocal tts_future, early_oral, early_rate
+                clean_oral = oral_text.strip()
+                if tts_future is None and clean_oral:
+                    early_oral = clean_oral
+                    early_rate = rate
+                    tts_future = pool.submit(session.tts.synthesize, clean_oral, rate)
+                    oral_ready_event.set()
+
+            def _run_llm() -> TutorResponse:
+                try:
+                    return session.orchestrator.process_turn(
+                        user_text,
+                        chat.profile,
+                        on_oral_ready=_on_oral_ready,
+                    )
+                except TypeError:
+                    return session.orchestrator.process_turn(user_text, chat.profile)
+
+            llm_future = pool.submit(_run_llm)
+
+            while not oral_ready_event.is_set() and not llm_future.done():
+                concurrent.futures.wait([llm_future], timeout=0.015)
+
+            early_tts_emitted = False
+            early_voice_elapsed = 0.0
+            provisional_user_added = False
+
+            if tts_future is not None and not llm_future.done():
+                concurrent.futures.wait(
+                    [tts_future, llm_future],
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if tts_future.done() and not llm_future.done():
+                    early_tts = _normalize_tts_result(tts_future.result())
+                    if early_tts is not None:
+                        early_tts_emitted = True
+                        speaking_state = _safe_fsm_transition(session.fsm, "on_response_ready")
+                        if user_text.strip():
+                            chat.messages.append(
+                                ChatMessage(
+                                    sender="user",
+                                    text=user_text,
+                                    timestamp=now_str,
+                                    card=None,
+                                    card_index=None,
+                                )
+                            )
+                            provisional_user_added = True
+                        chat.messages.append(
+                            ChatMessage(
+                                sender="tutor",
+                                text=early_oral or "",
+                                timestamp=now_str,
+                            )
+                        )
+                        early_voice_elapsed = time.perf_counter() - t_turn_start
+                        # Yield 2 temprano (Canal Auditivo): suena la voz del tutor mientras llega la tarjeta.
+                        yield (
+                            session,
+                            _render_status_badge(
+                                speaking_state,
+                                f"⚡ {early_voice_elapsed:.2f}s · Reproduciendo (analizando tarjeta...)",
+                            ),
+                            _to_int16_audio(early_tts),
+                            _render_chat_window(chat),
+                            _skip(),
+                            _skip(),
+                            gr.update(interactive=False),
+                            gr.update(interactive=False),
+                            _timer_update(active=False),
+                        )
+
+            tutor_response = llm_future.result()
+            total_elapsed = time.perf_counter() - t_turn_start
+            session.last_activity_ts = time.monotonic()
+
+            if early_tts_emitted:
+                _store_turn_messages(
+                    chat,
+                    tutor_response,
+                    now_str,
+                    provisional_user_added=provisional_user_added,
+                )
+                oral_changed = (
+                    tutor_response.oral_response.strip() != (early_oral or "").strip()
+                    or tutor_response.prosody_flags.rate != early_rate
+                )
+                if oral_changed:
+                    revised_tts = _normalize_tts_result(
+                        session.tts.synthesize(
+                            tutor_response.oral_response,
+                            tutor_response.prosody_flags.rate,
+                        )
+                    )
+                    tts_update = _to_int16_audio(revised_tts)
+                else:
+                    tts_update = _skip()
+
+                # Yield 3 asíncrono (Canal Visual): actualiza subrayados y tarjeta sin cortar el audio en curso.
+                yield (
+                    session,
+                    _render_status_badge(
+                        session.fsm.state,
+                        f"⚡ {early_voice_elapsed:.2f}s voz · {total_elapsed:.2f}s total",
+                    ),
+                    tts_update,
+                    _render_chat_window(chat),
+                    _render_error_cards(chat),
+                    gr.update(choices=session.chat_choices(), value=chat.chat_id),
+                    _skip(),
+                    _skip(),
+                    _skip(),
+                )
+                return
+
+            if (
+                tts_future is not None
+                and early_oral == tutor_response.oral_response
+                and early_rate == tutor_response.prosody_flags.rate
+            ):
+                tts_audio = _normalize_tts_result(tts_future.result())
+            else:
+                if tts_future is not None:
+                    try:
+                        tts_future.result()
+                    except Exception:
+                        pass
+                tts_audio = _normalize_tts_result(
+                    session.tts.synthesize(
+                        tutor_response.oral_response,
+                        tutor_response.prosody_flags.rate,
+                    )
+                )
+
+    except (ImportError, NotImplementedError, AttributeError, TypeError):
+        tutor_response, raw_tts = _run_pipeline_turn(session, chat, audio_16k)
+        tts_audio = _normalize_tts_result(raw_tts)
+        total_elapsed = time.perf_counter() - t_turn_start
+        session.last_activity_ts = time.monotonic()
+
+    _store_turn_messages(chat, tutor_response, now_str, provisional_user_added=False)
+    speaking_state = _safe_fsm_transition(session.fsm, "on_response_ready")
+    if tts_audio is None:
+        final_state = _safe_fsm_transition(session.fsm, "on_playback_finished")
+        yield (
+            session,
+            _render_status_badge(final_state, "Modo simulado · Tu turno"),
+            None,
+            _render_chat_window(chat),
+            _render_error_cards(chat),
+            gr.update(choices=session.chat_choices(), value=chat.chat_id),
+            gr.update(value=None, interactive=True),
+            _sync_send_btn_state(session),
+            _sync_silence_timer(session),
+        )
+    else:
+        yield (
+            session,
+            _render_status_badge(speaking_state, f"⚡ {total_elapsed:.2f}s · Reproduciendo respuesta"),
+            _to_int16_audio(tts_audio),
+            _render_chat_window(chat),
+            _render_error_cards(chat),
+            gr.update(choices=session.chat_choices(), value=chat.chat_id),
+            gr.update(interactive=False),
+            gr.update(interactive=False),
+            _timer_update(active=False),
+        )
 
 
 def _timer_update(**kwargs: Any) -> Any:
@@ -1608,6 +2071,13 @@ def build_app() -> gr.Blocks:
                     label="Mover este chat a carpeta",
                     interactive=True,
                 )
+                delete_chat_btn = gr.Button(
+                    "🗑️ Eliminar conversación",
+                    variant="stop",
+                    size="sm",
+                    elem_id="yarna-delete-chat-btn",
+                    elem_classes=["wa-action-btn"],
+                )
 
             # COLUMNA 2: Ventana de Chat (Burbujas + Micrófono)
             with gr.Column(scale=5, min_width=320, elem_classes=["wa-column"]):
@@ -1747,12 +2217,14 @@ def build_app() -> gr.Blocks:
             fn=filter_chats_by_folder,
             inputs=[folder_filter_dd, session_state],
             outputs=[session_state, chat_list],
+            show_progress="hidden",
         )
 
         move_folder_dd.change(
             fn=move_active_chat_to_folder,
             inputs=[move_folder_dd, session_state],
             outputs=[session_state, chat_list, status_banner],
+            show_progress="hidden",
         )
 
         chat_list.change(
@@ -1767,6 +2239,32 @@ def build_app() -> gr.Blocks:
                 mic_input,
                 send_btn,
             ],
+            show_progress="hidden",
+        ).then(
+            fn=_sync_silence_timer,
+            inputs=[session_state],
+            outputs=[silence_timer],
+            show_progress="hidden",
+        )
+
+        delete_chat_btn.click(
+            fn=delete_active_chat_handler,
+            inputs=[session_state],
+            outputs=[
+                session_state,
+                setup_view,
+                chat_view,
+                folder_filter_dd,
+                chat_list,
+                move_folder_dd,
+                status_banner,
+                chat_window,
+                error_cards_panel,
+                mic_input,
+                send_btn,
+                tts_output,
+            ],
+            show_progress="hidden",
         ).then(
             fn=_sync_silence_timer,
             inputs=[session_state],
@@ -1779,6 +2277,7 @@ def build_app() -> gr.Blocks:
             fn=resume_session_handler,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input, send_btn],
+            show_progress="hidden",
         ).then(
             fn=_sync_silence_timer,
             inputs=[session_state],
@@ -1790,6 +2289,7 @@ def build_app() -> gr.Blocks:
             fn=stop_session_handler,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input, send_btn],
+            show_progress="hidden",
         ).then(
             fn=_sync_silence_timer,
             inputs=[session_state],
@@ -1799,12 +2299,7 @@ def build_app() -> gr.Blocks:
 
         def _wire_auto_turn(trigger: Any) -> None:
             trigger(
-                fn=_mark_processing_ui,
-                inputs=[mic_input, session_state],
-                outputs=[status_banner, send_btn, silence_timer],
-                show_progress="hidden",
-            ).then(
-                fn=process_turn_handler,
+                fn=stream_turn_handler,
                 inputs=[mic_input, session_state],
                 outputs=[
                     session_state,
@@ -1814,11 +2309,9 @@ def build_app() -> gr.Blocks:
                     error_cards_panel,
                     chat_list,
                     mic_input,
+                    send_btn,
+                    silence_timer,
                 ],
-            ).then(
-                fn=_sync_post_turn_ui,
-                inputs=[session_state],
-                outputs=[send_btn, silence_timer],
                 show_progress="hidden",
             )
 
@@ -1843,6 +2336,7 @@ def build_app() -> gr.Blocks:
             fn=on_audio_playback_end,
             inputs=[session_state],
             outputs=[session_state, status_banner, mic_input],
+            show_progress="hidden",
         ).then(
             fn=_sync_post_turn_ui,
             inputs=[session_state],

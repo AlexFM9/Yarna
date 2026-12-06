@@ -486,6 +486,124 @@ class TestUIAudioAndFSMIntegration(unittest.TestCase):
         finally:
             ui_app._run_pipeline_turn = orig_runner
 
+    def test_delete_active_chat_switches_to_remaining_and_returns_to_setup_when_last(self) -> None:
+        """Eliminar un chat cambia al siguiente; al eliminar el último vuelve a la pantalla inicial."""
+        self.assertIn(".no-flicker-html .meta-text", ui_app.CUSTOM_CSS)
+        self.assertIn(".no-flicker-html .progress-text", ui_app.CUSTOM_CSS)
+
+        session = self._build_session_with_strict_fsm()
+        ui_app._safe_fsm_transition(session.fsm, "start_session")
+        first_chat = session.active_chat
+        assert first_chat is not None
+
+        second_chat = session._create_thread(
+            title="Entrevista técnica",
+            folder="Trabajo y Estudios",
+            level_label="B2/C1",
+            register_mode=SocialRegister.FORMAL,
+        )
+        second_chat.messages.append(
+            ui_app.ChatMessage(sender="user", text="Good morning.", timestamp="10:00")
+        )
+        second_chat.messages.append(
+            ui_app.ChatMessage(sender="tutor", text="Good morning! Please have a seat.", timestamp="10:00")
+        )
+        session.chats[second_chat.chat_id] = second_chat
+        session.selected_folder_filter = "Trabajo y Estudios"
+        session.active_chat_id = second_chat.chat_id
+
+        loaded_turns: list[list[tuple[str, str]]] = []
+        session.orchestrator = SimpleNamespace(
+            load_history=lambda turns: loaded_turns.append(list(turns)),
+            reset_history=lambda: loaded_turns.append([]),
+        )
+
+        # 1. Al eliminar el único chat de la carpeta filtrada, vuelve a "Todas" y abre first_chat
+        res_mid = ui_app.delete_active_chat_handler(session)
+        self.assertNotIn(second_chat.chat_id, session.chats)
+        self.assertEqual(session.active_chat_id, first_chat.chat_id)
+        self.assertEqual(session.selected_folder_filter, "Todas")
+        self.assertFalse(res_mid[1]["visible"])  # setup_view oculta
+        self.assertTrue(res_mid[2]["visible"])   # chat_view visible
+        self.assertEqual(session.fsm.state, SystemState.LISTENING)
+        self.assertEqual(loaded_turns[-1], [])
+
+        # 2. Al eliminar el último chat restante, resetea FSM a IDLE y muestra setup_view
+        res_last = ui_app.delete_active_chat_handler(session)
+        self.assertEqual(len(session.chats), 0)
+        self.assertIsNone(session.active_chat_id)
+        self.assertTrue(res_last[1]["visible"])   # setup_view visible
+        self.assertFalse(res_last[2]["visible"])  # chat_view oculta
+        self.assertEqual(session.fsm.state, SystemState.IDLE)
+        self.assertFalse(res_last[9]["interactive"])  # mic desactivado
+
+        if importlib.util.find_spec("gradio") is not None:
+            demo = ui_app.build_app()
+            del_btns = [
+                b
+                for b in demo.blocks.values()
+                if getattr(b, "elem_id", None) == "yarna-delete-chat-btn"
+            ]
+            self.assertEqual(len(del_btns), 1)
+
+    def test_stream_turn_handler_delivers_audio_before_slow_visual_card(self) -> None:
+        """stream_turn_handler emite PROCESSING, luego TTS temprano en SPEAKING y al final la tarjeta visual."""
+        import threading
+
+        session = self._build_session_with_strict_fsm()
+        ui_app._safe_fsm_transition(session.fsm, "start_session")
+        chat = session.active_chat
+        assert chat is not None
+
+        allow_card_finish = threading.Event()
+
+        def fake_process_turn(text: str, profile: SessionProfile, on_oral_ready=None) -> TutorResponse:
+            if on_oral_ready is not None:
+                on_oral_ready("Oh, you went there yesterday!", 0.80)
+            allow_card_finish.wait(timeout=2.0)
+            return TutorResponse(
+                transcript=text,
+                oral_response="Oh, you went there yesterday!",
+                visual_card=VisualCard(
+                    correction="I went there yesterday.",
+                    category=CorrectionCategory.GRAMMAR,
+                    explanation="Usa 'went' en pasado.",
+                ),
+                prosody_flags=ProsodyFlags(rate=0.80, pitch=0.0),
+            )
+
+        session.vad = VoiceActivityDetector(sample_rate=SAMPLE_RATE, use_silero=False)
+        session.stt = SimpleNamespace(
+            transcribe=lambda audio, sample_rate=SAMPLE_RATE, initial_prompt=None: {
+                "text": "I go there yesterday."
+            }
+        )
+        session.orchestrator = SimpleNamespace(process_turn=fake_process_turn)
+        session.tts = SimpleNamespace(
+            synthesize=lambda text, rate=1.0: (SAMPLE_RATE, np.ones(800, dtype=np.float32) * 0.1)
+        )
+
+        speech = (0.3 * np.sin(2.0 * np.pi * 300.0 * np.linspace(0.0, 0.4, int(0.4 * SAMPLE_RATE)))).astype(
+            np.float32
+        )
+        gen = ui_app.stream_turn_handler((SAMPLE_RATE, speech), session)
+
+        y1 = next(gen)
+        self.assertEqual(session.fsm.state, SystemState.PROCESSING)
+        self.assertIn("PROCESANDO", y1[1])
+
+        y2 = next(gen)
+        self.assertEqual(session.fsm.state, SystemState.SPEAKING)
+        self.assertIsNotNone(y2[2])  # tts_output temprano emitido
+        self.assertFalse(y2[6]["interactive"])  # mic bloqueado durante audio
+        self.assertEqual(len(chat.error_cards), 0)
+
+        allow_card_finish.set()
+        y3 = next(gen)
+        self.assertEqual(y3[2], ui_app._skip())  # no corta ni reinicia el audio en curso
+        self.assertEqual(len(chat.error_cards), 1)
+        self.assertIn("Tarjeta #1", y3[4])
+
 
 if __name__ == "__main__":
     unittest.main()

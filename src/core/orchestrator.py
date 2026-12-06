@@ -29,12 +29,12 @@ SUPPORTED_PROVIDERS = {"ollama", "openai", "gemini", "mock"}
 
 
 class _OllamaCompactOutput(BaseModel):
-    """Esquema plano para Ollama: minimiza tokens GBNF y evita bucles de indentación."""
+    """Esquema plano para Ollama: clasifica primero `category` y obliga las 4 claves JSON."""
 
-    reply: str = Field(..., min_length=1)
     category: CorrectionCategory
-    correction: str = ""
-    explanation: str = ""
+    reply: str = Field(..., min_length=1)
+    correction: str = Field(...)
+    explanation: str = Field(...)
 
 
 _OLLAMA_RESPONSE_SCHEMA: dict[str, Any] = _OllamaCompactOutput.model_json_schema()
@@ -145,7 +145,7 @@ class CognitiveOrchestrator:
                     options={
                         "num_ctx": 1024,
                         "num_predict": 32,
-                        "temperature": 0.25,
+                        "temperature": 0.15,
                         "repeat_penalty": 1.15,
                     },
                 )
@@ -197,8 +197,8 @@ class CognitiveOrchestrator:
         if self._provider == "ollama":
             ollama_options = {
                 "num_ctx": 1024,
-                "num_predict": 180,
-                "temperature": 0.25,
+                "num_predict": 140,
+                "temperature": 0.15,
                 "repeat_penalty": 1.15,
             }
             if on_oral_ready is not None:

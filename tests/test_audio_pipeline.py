@@ -144,7 +144,7 @@ class TestFasterWhisperSTT(unittest.TestCase):
                 self.assertEqual(stt_cpu.compute_type, "int8")
 
     def test_transcribe_contract_and_resampling(self) -> None:
-        """Verifica re-muestreo de 44.1 kHz a 16 kHz, beam_size=2, initial_prompt y salida."""
+        """Verifica re-muestreo de 44.1 kHz a 16 kHz, beam_size=1, initial_prompt y salida."""
 
         class FakeWhisperModel:
             def __init__(self) -> None:
@@ -177,7 +177,7 @@ class TestFasterWhisperSTT(unittest.TestCase):
         self.assertEqual(res["fin_ms"], 900)
         self.assertGreater(res["confidence"], 0.8)
         self.assertEqual(fake_model.calls[0]["len"], int(0.5 * SAMPLE_RATE))
-        self.assertEqual(fake_model.calls[0]["beam_size"], 2)
+        self.assertEqual(fake_model.calls[0]["beam_size"], 1)
         self.assertEqual(fake_model.calls[0]["temperature"], 0.0)
         self.assertEqual(fake_model.calls[0]["initial_prompt"], "Coffee shop dialogue.")
         self.assertFalse(fake_model.calls[0]["vad_filter"])

@@ -143,7 +143,7 @@ class FasterWhisperSTT:
         compute_type: str | None = None,
         prefer_english_model: bool = True,
         download_root: str | None = None,
-        beam_size: int = 2,
+        beam_size: int = 1,
         default_initial_prompt: str | None = _DEFAULT_INITIAL_PROMPT,
     ) -> None:
         """Configura los parámetros del motor `faster-whisper`.
@@ -156,7 +156,7 @@ class FasterWhisperSTT:
             compute_type: Tipo numérico en CTranslate2 (`"float16"`, `"int8"`, etc.).
             prefer_english_model: Añade `.en` automáticamente a los tamaños estándar.
             download_root: Carpeta donde almacenar en caché los pesos descargados.
-            beam_size: Ancho de haz para decodificación (2 equilibra precisión L2 y velocidad).
+            beam_size: Ancho de haz para decodificación (1 minimiza latencia manteniendo calidad).
             default_initial_prompt: Contexto inicial en inglés para estabilizar el léxico.
         """
         _register_nvidia_dll_dirs()

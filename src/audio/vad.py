@@ -466,27 +466,65 @@ class VoiceActivityDetector:
             signal = centered.astype(np.float32, copy=False)
 
         self._reset_silero_states()
-        speech_indices: list[int] = []
         total_windows = signal.size // self.window_samples
-
-        # Recorremos toda la grabación anotando los índices de las ventanas que contienen voz.
-        for idx in range(total_windows):
-            start = idx * self.window_samples
-            window = signal[start : start + self.window_samples]
-            if self._is_window_speech(window):
-                speech_indices.append(idx)
-
-        self._reset_silero_states()
-
-        if not speech_indices:
+        if total_windows == 0:
             return np.empty(0, dtype=np.float32)
+
+        windows = signal[: total_windows * self.window_samples].reshape(
+            total_windows, self.window_samples
+        )
+        rms_all = np.sqrt(np.mean(np.square(windows, dtype=np.float64), axis=1))
+
+        if self._model is None or self._torch is None:
+            energy_thresh = self._adaptive_energy_threshold()
+            speech_indices = np.flatnonzero(rms_all >= energy_thresh).tolist()
+            if not speech_indices:
+                return np.empty(0, dtype=np.float32)
+            first_idx = int(speech_indices[0])
+            last_idx = int(speech_indices[-1])
+        else:
+            first_idx: int | None = None
+            for idx in range(total_windows):
+                if rms_all[idx] < 1e-5:
+                    continue
+                if self._is_window_speech(windows[idx]):
+                    first_idx = idx
+                    break
+            self._reset_silero_states()
+
+            if first_idx is None:
+                return np.empty(0, dtype=np.float32)
+
+            energy_hits = np.flatnonzero(rms_all >= max(0.008, self._e_base))
+            last_idx = first_idx
+            if energy_hits.size > 0:
+                tail_cand = int(energy_hits[-1])
+                band_start = max(first_idx, tail_cand - 16)
+                band_end = min(total_windows - 1, tail_cand + 8)
+                band_hits: list[int] = []
+                for idx in range(band_start, band_end + 1):
+                    if self._is_window_speech(windows[idx]):
+                        band_hits.append(idx)
+                self._reset_silero_states()
+                if band_hits:
+                    last_idx = band_hits[-1]
+                elif band_start > first_idx:
+                    for idx in range(first_idx, total_windows):
+                        if self._is_window_speech(windows[idx]):
+                            last_idx = idx
+                    self._reset_silero_states()
+            else:
+                for idx in range(first_idx, total_windows):
+                    if self._is_window_speech(windows[idx]):
+                        last_idx = idx
+                self._reset_silero_states()
 
         # Recortamos desde la primera hasta la última ventana con voz añadiendo el margen padding_sec.
         pad_samples = int(round(padding_sec * self.sample_rate))
-        start_sample = max(0, speech_indices[0] * self.window_samples - pad_samples)
+        start_sample = max(0, first_idx * self.window_samples - pad_samples)
         end_sample = min(
             signal.size,
-            (speech_indices[-1] + 1) * self.window_samples + pad_samples,
+            (last_idx + 1) * self.window_samples + pad_samples,
         )
         _ = LEVEL_PARAMS.get(level, LEVEL_PARAMS["A2"])
         return normalize_pcm(signal[start_sample:end_sample], peak_normalize=True)

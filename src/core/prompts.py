@@ -8,45 +8,47 @@ from src.core.schemas import CEFRLevel, SessionProfile, SocialRegister
 LEVEL_INSTRUCTIONS: dict[CEFRLevel, str] = {
     CEFRLevel.A2: (
         "Level A2 (Basic): Keep your oral reply simple and short using everyday vocabulary. "
-        "Still flag clear grammar, syntax, or unnatural calque errors in feedback."
+        "Still flag clear grammar, tense, preposition, word-order, or calque errors in feedback."
     ),
     CEFRLevel.B2_C1: (
         "Level B2/C1 (Advanced): Use natural connected speech, idioms, and rich vocabulary. "
-        "Expect accurate collocations, phrasal verbs, and pragmatic nuance."
+        "Flag grammar errors, wrong prepositions, broken or incoherent phrasing, literal calques, "
+        "collocation mistakes, or inappropriate register."
     ),
 }
 
 REGISTER_INSTRUCTIONS: dict[SocialRegister, str] = {
     SocialRegister.FORMAL: (
-        "Formal register: Require polite indirect phrasing ('Could you please...', 'I would appreciate...'). "
-        "Any direct imperative or blunt demand without 'please'/'Could you' (e.g., 'Give me...', 'Send me...', 'Tell me...') "
-        "MUST be flagged as 'pragmatics'."
+        "Formal register: Require polite, professional phrasing ('Could you please...', 'I would like to...'). "
+        "Flag blunt imperatives ('Give me...', 'Send me...') AND overly casual fillers/slang "
+        "('guy', 'dude', 'it's okay' as closing) as 'pragmatics'."
     ),
     SocialRegister.INFORMAL: (
         "Informal register: Favor contractions, natural idioms, and casual flow. "
-        "Flag overly stiff phrasing."
+        "Flag overly stiff phrasing as 'pragmatics'."
     ),
     SocialRegister.EVERYDAY: (
-        "Everyday register: Keep a warm, natural tone suited to daily conversation."
+        "Everyday register: Keep a warm, natural tone suited to daily conversation; "
+        "flag rude phrasing or unnatural calques."
     ),
 }
 
 _PRAGMATICS_EXAMPLES: dict[SocialRegister, str] = {
     SocialRegister.FORMAL: (
-        'Register error ("Send me the file now") -> '
-        '{"reply":"Of course, I will send it right away.","category":"pragmatics",'
-        '"correction":"Could you please send me the file?",'
+        'User: "Give me the contract right now."\n'
+        '{"category":"pragmatics","reply":"Certainly, I will send it over shortly.",'
+        '"correction":"Could you please send me the contract?",'
         '"explanation":"En registro formal evita imperativos bruscos; usa \'Could you please...\'."}'
     ),
     SocialRegister.INFORMAL: (
-        'Register error ("I would be most obliged to request water") -> '
-        '{"reply":"Sure, here is some water!","category":"pragmatics",'
+        'User: "I would be most obliged to request water."\n'
+        '{"category":"pragmatics","reply":"Sure, here is some water!",'
         '"correction":"Could I grab some water?",'
         '"explanation":"En registro informal suena demasiado rígido; usa expresiones cotidianas."}'
     ),
     SocialRegister.EVERYDAY: (
-        'Register error ("Give me the menu now") -> '
-        '{"reply":"Sure, here is the menu for you.","category":"pragmatics",'
+        'User: "Give me the menu now."\n'
+        '{"category":"pragmatics","reply":"Sure, here is the menu for you.",'
         '"correction":"Could I see the menu, please?",'
         '"explanation":"Resulta demasiado brusco; suaviza la petición con \'please\'."}'
     ),
@@ -69,16 +71,22 @@ def build_system_prompt(profile: SessionProfile, compact_schema: bool = False) -
         pragmatics_example = _PRAGMATICS_EXAMPLES[profile.register_mode]
         return (
             f"{header}"
-            "Output ONLY compact single-line JSON with keys: reply, category, correction, explanation.\n"
-            "- `reply`: 1 short in-role English sentence (max 15 words). Use IMPLICIT RECAST on errors without mentioning grammar.\n"
-            "- `category`: 'ok' | 'grammar' | 'pragmatics'. Check carefully: mark 'grammar' for any verb, article, preposition, word-order error, or literal calque (e.g. 'the fluent that I wish', 'help me in this improve myself'); mark 'pragmatics' if rude, stiff, or unnatural for the register; mark 'ok' ONLY if the sentence is truly natural and error-free.\n"
-            "- `correction`: complete corrected English sentence when category!='ok', else \"\".\n"
-            "- `explanation`: concise explanation in SPANISH (max 15 words) when category!='ok', else \"\".\n"
-            f"- `prosody_flags`: rate={target_rate}, pitch=0.0.\n"
+            'Respond ONLY with JSON: {"category","reply","correction","explanation"}.\n'
+            "- `category`: 'grammar' (tense, preposition, article, calque, or broken/incoherent syntax), 'pragmatics' (wrong tone or register), or 'ok' (ONLY if 100% accurate and natural).\n"
+            "- `reply`: 1 short in-role English sentence (max 14 words) using IMPLICIT RECAST.\n"
+            "- `correction`: when category is 'grammar' or 'pragmatics', ALWAYS write the complete corrected English sentence keeping 'I'/'my'.\n"
+            "- `explanation`: when category is 'grammar' or 'pragmatics', ALWAYS explain why in concise SPANISH (max 14 words).\n"
             "Examples:\n"
-            'Correct input -> {"reply":"Sure! Would you like milk with that?","category":"ok","correction":"","explanation":""}\n'
-            'Error input ("I go there yesterday") -> {"reply":"Oh, you went there yesterday! Was it fun?","category":"grammar","correction":"I went there yesterday.","explanation":"Usa \'went\' en pasado con \'yesterday\'."}\n'
-            'Calque error ("My English is not the good that I want") -> {"reply":"Your English is already quite good, and practice helps!","category":"grammar","correction":"My English is not as good as I want.","explanation":"Para comparar usa \'as + adjetivo + as\', no \'the ... that\'."}\n'
+            'User: "I would like a coffee, please."\n'
+            '{"category":"ok","reply":"Coming right up! Anything else?","correction":"","explanation":""}\n'
+            'User: "Good morning, I would like to discuss my experience."\n'
+            '{"category":"ok","reply":"Good morning! Please tell me about your recent roles.","correction":"","explanation":""}\n'
+            'User: "I go there yesterday."\n'
+            '{"category":"grammar","reply":"Oh, you went there yesterday! Was it good?","correction":"I went there yesterday.","explanation":"Usa \'went\' en pasado con \'yesterday\'."}\n'
+            'User: "My English is not the good that I want."\n'
+            '{"category":"grammar","reply":"Your English is already quite good!","correction":"My English is not as good as I want.","explanation":"Usa \'as + adjetivo + as\', no \'the ... that\'."}\n'
+            'User: "Hey dude, I want to talk with you with some problems they have. It\'s okay."\n'
+            '{"category":"grammar","reply":"I would be happy to discuss those global issues with you.","correction":"I would like to talk to you about some current problems. Is that alright?","explanation":"Usa \'talk to you about\' en lugar de \'talk with you with\' y evita el tono informal."}\n'
             f"{pragmatics_example}"
         )
 

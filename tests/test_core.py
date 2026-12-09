@@ -301,9 +301,9 @@ def test_extract_complete_json_string_field_and_streaming_callback() -> None:
     orch = CognitiveOrchestrator(Settings(llm_provider="ollama"))
     profile = SessionProfile(level=CEFRLevel.A2)
     chunks = [
-        {"message": {"content": '{"category":"ok","reply":"What kind'}},
-        {"message": {"content": ' of coffee?","correction":'}},
-        {"message": {"content": '"","explanation":""}'}},
+        {"message": {"content": '{"category":"ok","correction":"","explanation":""'}},
+        {"message": {"content": ',"reply":"What kind'}},
+        {"message": {"content": ' of coffee?"}'}},
     ]
     received: list[tuple[str, float]] = []
 
@@ -328,10 +328,151 @@ def test_ollama_compact_schema_prioritizes_category_and_requires_four_fields() -
     from src.core.orchestrator import _OLLAMA_RESPONSE_SCHEMA
 
     props = list(_OLLAMA_RESPONSE_SCHEMA["properties"].keys())
-    assert props[0] == "category"
+    assert props == ["category", "correction", "explanation", "reply"]
     assert set(_OLLAMA_RESPONSE_SCHEMA["required"]) == {
         "category",
         "reply",
         "correction",
         "explanation",
     }
+
+
+def test_orchestrator_discards_correction_leaking_oral_reply() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+    leaked = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "I'm not really sure what my daily routine is like at home.",
+            "explanation": "Usa 'not really sure' en lugar de 'don't really have'.",
+            "reply": "I'm not really sure what my daily routine is like at home.",
+        }
+    )
+
+    with patch.object(orch, "_call_llm", return_value=leaked):
+        resp = orch.process_turn(
+            "What is your daily routine when you stay home?", profile
+        )
+
+    assert resp.oral_response == "I'm not really sure what my daily routine is like at home."
+    assert resp.visual_card == VisualCard()
+
+
+def test_orchestrator_discards_spanish_text_in_correction_and_tutor_answer_flip() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+
+    spanish_in_correction = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "Usa 'went' en pasado con 'yesterday'.",
+            "explanation": "",
+            "reply": "Oh, you went there yesterday!",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=spanish_in_correction):
+        resp1 = orch.process_turn("Yesterday I go there.", profile)
+    assert resp1.visual_card == VisualCard()
+
+    flipped_perspective = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "I can give you a coffee; are you hungry?",
+            "explanation": "Usa 'a' en lugar de 'one'.",
+            "reply": "Sure, here is a coffee!",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=flipped_perspective):
+        resp2 = orch.process_turn(
+            "Can you give me one coffee because I didn't eat breakfast?",
+            profile,
+        )
+    assert resp2.visual_card == VisualCard()
+
+
+def test_orchestrator_strips_hallucinated_quote_in_explanation() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+
+    partial_hallucination = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "Do you like playing football or watching movies?",
+            "explanation": "Se usan 'playing' y 'watching', no 'play' y 'watch'. También se usa 'or' en lugar de 'and'.",
+            "reply": "I prefer watching movies!",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=partial_hallucination):
+        resp1 = orch.process_turn("Do you like play football or you prefer watch movies?", profile)
+
+    assert resp1.visual_card.category == CorrectionCategory.GRAMMAR
+    assert resp1.visual_card.explanation == "Se usan 'playing' y 'watching', no 'play' y 'watch'."
+
+    total_hallucination = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "What is your daily routine at home?",
+            "explanation": "Usa 'routine' en lugar de 'homework'.",
+            "reply": "At home I read books.",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=total_hallucination):
+        resp2 = orch.process_turn("What is your daily job at home?", profile)
+
+    assert resp2.visual_card.category == CorrectionCategory.GRAMMAR
+    assert resp2.visual_card.explanation == (
+        "Revisa la estructura sugerida para que la frase sea correcta y natural en inglés."
+    )
+
+
+def test_orchestrator_discards_noop_capitalization_and_low_overlap_rewrites() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+
+    noop_cap = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "Hello! How are you today?",
+            "explanation": "Usa 'How are you?' en lugar de 'how are you'.",
+            "reply": "Hello! I'm fine, thank you for asking.",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=noop_cap):
+        r1 = orch.process_turn("I said hello, how are you?", profile)
+    assert r1.visual_card == VisualCard()
+
+    low_overlap = json.dumps(
+        {
+            "category": "grammar",
+            "correction": "We both know that, don't we?",
+            "explanation": "Usa 'that' para introducir una afirmación y evita la concordancia con 'you'.",
+            "reply": "Yes, we both do.",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=low_overlap):
+        r2 = orch.process_turn("I know, so are you.", profile)
+    assert r2.visual_card == VisualCard()
+
+
+def test_orchestrator_catches_classic_spanish_l2_calques_when_llm_misses() -> None:
+    orch = CognitiveOrchestrator(Settings(llm_provider="mock"))
+    profile = SessionProfile(level=CEFRLevel.A2)
+
+    ok_age = json.dumps(
+        {
+            "category": "ok",
+            "correction": "",
+            "explanation": "",
+            "reply": "Nice! What do you study?",
+        }
+    )
+    with patch.object(orch, "_call_llm", return_value=ok_age):
+        r1 = orch.process_turn("I have 22 years old and I live in Spain.", profile)
+    assert r1.visual_card.category == CorrectionCategory.GRAMMAR
+    assert r1.visual_card.correction == "I am 22 years old and I live in Spain."
+    assert "to be" in r1.visual_card.explanation
+
+    with patch.object(orch, "_call_llm", return_value=ok_age):
+        r2 = orch.process_turn("I am agree with you.", profile)
+    assert r2.visual_card.category == CorrectionCategory.GRAMMAR
+    assert r2.visual_card.correction == "I agree with you."

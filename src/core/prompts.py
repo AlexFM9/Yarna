@@ -36,21 +36,21 @@ REGISTER_INSTRUCTIONS: dict[SocialRegister, str] = {
 _PRAGMATICS_EXAMPLES: dict[SocialRegister, str] = {
     SocialRegister.FORMAL: (
         'User: "Give me the contract right now."\n'
-        '{"category":"pragmatics","reply":"Certainly, I will send it over shortly.",'
-        '"correction":"Could you please send me the contract?",'
-        '"explanation":"En registro formal evita imperativos bruscos; usa \'Could you please...\'."}'
+        '{"category":"pragmatics","correction":"Could you please send me the contract?",'
+        '"explanation":"En registro formal evita imperativos bruscos; usa \'Could you please...\'",'
+        '"reply":"Certainly, I will send the contract over shortly."}'
     ),
     SocialRegister.INFORMAL: (
         'User: "I would be most obliged to request water."\n'
-        '{"category":"pragmatics","reply":"Sure, here is some water!",'
-        '"correction":"Could I grab some water?",'
-        '"explanation":"En registro informal suena demasiado rígido; usa expresiones cotidianas."}'
+        '{"category":"pragmatics","correction":"Could I grab some water?",'
+        '"explanation":"En registro informal suena demasiado rígido; usa una forma cotidiana.",'
+        '"reply":"Sure, here is some water!"}'
     ),
     SocialRegister.EVERYDAY: (
         'User: "Give me the menu now."\n'
-        '{"category":"pragmatics","reply":"Sure, here is the menu for you.",'
-        '"correction":"Could I see the menu, please?",'
-        '"explanation":"Resulta demasiado brusco; suaviza la petición con \'please\'."}'
+        '{"category":"pragmatics","correction":"Could I see the menu, please?",'
+        '"explanation":"Resulta demasiado brusco; suaviza la petición con \'please\'.",'
+        '"reply":"Of course, here is the menu for you."}'
     ),
 }
 
@@ -71,22 +71,25 @@ def build_system_prompt(profile: SessionProfile, compact_schema: bool = False) -
         pragmatics_example = _PRAGMATICS_EXAMPLES[profile.register_mode]
         return (
             f"{header}"
-            'Respond ONLY with JSON: {"category","reply","correction","explanation"}.\n'
-            "- `category`: 'grammar' (tense, preposition, article, calque, or broken/incoherent syntax), 'pragmatics' (wrong tone or register), or 'ok' (ONLY if 100% accurate and natural).\n"
-            "- `reply`: 1 short in-role English sentence (max 14 words) using IMPLICIT RECAST.\n"
-            "- `correction`: when category is 'grammar' or 'pragmatics', ALWAYS write the complete corrected English sentence keeping 'I'/'my'.\n"
-            "- `explanation`: when category is 'grammar' or 'pragmatics', ALWAYS explain why in concise SPANISH (max 14 words).\n"
+            'Output ONLY single-line JSON: {"category","correction","explanation","reply"}.\n'
+            "RULES:\n"
+            "1. `category`: evaluate ONLY the USER's message. Use 'ok' whenever the USER's English is grammatically valid and appropriate (do NOT invent nitpicks or alter valid 'please'/'team structure'). NEVER flag capitalization or punctuation (input is spoken speech). NEVER paraphrase valid short greetings or phrases (e.g. 'Hello, how are you?', 'I said hello, how are you?'). Use 'grammar' ONLY for real grammar/verb/preposition/calque/syntax mistakes; 'pragmatics' ONLY for clear tone/register mismatch.\n"
+            "2. `correction`: if category!='ok', rewrite ONLY the USER's sentence/question in natural English keeping the USER's subject, meaning, and '?' if it is a question (NEVER write your answer here). If 'ok', write \"\".\n"
+            "3. `explanation`: if category!='ok', brief reason in SPANISH (max 15 words) citing ONLY words the USER actually wrote. If 'ok', write \"\".\n"
+            "4. `reply`: 1 short in-role English reply (max 14 words) answering the USER using IMPLICIT RECAST.\n"
             "Examples:\n"
-            'User: "I would like a coffee, please."\n'
-            '{"category":"ok","reply":"Coming right up! Anything else?","correction":"","explanation":""}\n'
-            'User: "Good morning, I would like to discuss my experience."\n'
-            '{"category":"ok","reply":"Good morning! Please tell me about your recent roles.","correction":"","explanation":""}\n'
-            'User: "I go there yesterday."\n'
-            '{"category":"grammar","reply":"Oh, you went there yesterday! Was it good?","correction":"I went there yesterday.","explanation":"Usa \'went\' en pasado con \'yesterday\'."}\n'
-            'User: "My English is not the good that I want."\n'
-            '{"category":"grammar","reply":"Your English is already quite good!","correction":"My English is not as good as I want.","explanation":"Usa \'as + adjetivo + as\', no \'the ... that\'."}\n'
-            'User: "Hey dude, I want to talk with you with some problems they have. It\'s okay."\n'
-            '{"category":"grammar","reply":"I would be happy to discuss those global issues with you.","correction":"I would like to talk to you about some current problems. Is that alright?","explanation":"Usa \'talk to you about\' en lugar de \'talk with you with\' y evita el tono informal."}\n'
+            'User: "How are you today? What did you do this morning?"\n'
+            '{"category":"ok","correction":"","explanation":"","reply":"I am great, thanks! I went for a walk this morning."}\n'
+            'User: "I would like a coffee with milk, please."\n'
+            '{"category":"ok","correction":"","explanation":"","reply":"One coffee with milk coming right up! Anything else?"}\n'
+            'User: "Could you tell me more about your team?"\n'
+            '{"category":"ok","correction":"","explanation":"","reply":"Sure, we are a small team of six engineers."}\n'
+            'User: "What is your daily job when you are in home?"\n'
+            '{"category":"grammar","correction":"What is your daily routine when you are at home?","explanation":"Se dice \'at home\' (no \'in home\') y \'daily routine\' para la rutina diaria.","reply":"At home my daily routine is cooking and reading. What about yours?"}\n'
+            'User: "Yesterday I go to the store and buyed milk."\n'
+            '{"category":"grammar","correction":"Yesterday I went to the store and bought milk.","explanation":"En pasado usa los verbos irregulares \'went\' y \'bought\'.","reply":"Oh, you went to the store and bought milk! Did you get anything else?"}\n'
+            'User: "My English is not the fluent that I wish."\n'
+            '{"category":"grammar","correction":"My English is not as fluent as I would like.","explanation":"Usa \'as + adjetivo + as\', no \'the ... that\'.","reply":"Your English is already quite fluent, and practicing helps a lot!"}\n'
             f"{pragmatics_example}"
         )
 

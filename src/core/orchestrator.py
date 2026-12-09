@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+import difflib
 import json
 import logging
 import os
@@ -29,12 +30,12 @@ SUPPORTED_PROVIDERS = {"ollama", "openai", "gemini", "mock"}
 
 
 class _OllamaCompactOutput(BaseModel):
-    """Esquema plano para Ollama: clasifica primero `category` y obliga las 4 claves JSON."""
+    """Esquema plano para Ollama: corrige al alumno antes de generar `reply` para evitar mezclas."""
 
     category: CorrectionCategory
-    reply: str = Field(..., min_length=1)
     correction: str = Field(...)
     explanation: str = Field(...)
+    reply: str = Field(..., min_length=1)
 
 
 _OLLAMA_RESPONSE_SCHEMA: dict[str, Any] = _OllamaCompactOutput.model_json_schema()
@@ -145,7 +146,7 @@ class CognitiveOrchestrator:
                     options={
                         "num_ctx": 1024,
                         "num_predict": 32,
-                        "temperature": 0.15,
+                        "temperature": 0.1,
                         "repeat_penalty": 1.15,
                     },
                 )
@@ -198,7 +199,7 @@ class CognitiveOrchestrator:
             ollama_options = {
                 "num_ctx": 1024,
                 "num_predict": 140,
-                "temperature": 0.15,
+                "temperature": 0.1,
                 "repeat_penalty": 1.15,
             }
             if on_oral_ready is not None:
@@ -315,6 +316,238 @@ class CognitiveOrchestrator:
         cleaned = re.sub(r"[^\w\s]", "", text.lower())
         return re.sub(r"\s+", " ", cleaned).strip()
 
+    @classmethod
+    def _text_similarity(cls, a: str, b: str) -> float:
+        na = cls._normalize_for_compare(a)
+        nb = cls._normalize_for_compare(b)
+        if not na or not nb:
+            return 0.0
+        return difflib.SequenceMatcher(None, na, nb).ratio()
+
+    @staticmethod
+    def _looks_like_spanish_explanation(text: str) -> bool:
+        lower = text.strip().lower()
+        if not lower:
+            return False
+        prefixes = (
+            "usa ",
+            "evita ",
+            "se dice ",
+            "se usa ",
+            "en lugar de",
+            "el error",
+            "falta ",
+            "debes ",
+        )
+        return lower.startswith(prefixes) or " en lugar de " in lower or " en vez de " in lower
+
+    @classmethod
+    def _looks_like_tutor_answer(cls, correction: str, transcript: str) -> bool:
+        corr_low = correction.strip().lower()
+        user_low = transcript.strip().lower()
+        if not corr_low:
+            return False
+        tutor_prefixes = (
+            "i can give you",
+            "i can make you",
+            "i can help you",
+            "of course,",
+            "sure,",
+            "certainly,",
+            "actually,",
+            "i'm not really sure",
+        )
+        if corr_low.startswith(tutor_prefixes) and not user_low.startswith(tutor_prefixes):
+            return True
+        if user_low.startswith("i ") and corr_low.startswith("you "):
+            return True
+        if transcript.strip().endswith("?") and "?" not in correction:
+            if cls._text_similarity(correction, transcript) < 0.35:
+                return True
+        return False
+
+    @classmethod
+    def _word_overlap_ratio(cls, transcript: str, correction: str) -> float:
+        user_words = set(cls._normalize_for_compare(transcript).split())
+        corr_words = set(cls._normalize_for_compare(correction).split())
+        if not user_words:
+            return 0.0
+        return len(user_words & corr_words) / len(user_words)
+
+    _TRIVIAL_VALID_PHRASES: frozenset[str] = frozenset(
+        {
+            "hello",
+            "hi",
+            "hello how are you",
+            "hi how are you",
+            "i said hello how are you",
+            "how are you",
+            "how are you doing",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "thank you",
+            "thanks",
+            "thanks a lot",
+            "you are welcome",
+            "yes",
+            "no",
+            "okay",
+            "ok",
+        }
+    )
+
+    _NOOP_PAIR_PATTERN = re.compile(
+        r"""['"“]([^'"”]+)['"”]\s+(?:en lugar de|en vez de|instead of|por|a)\s+['"“]([^'"”]+)['"”]""",
+        flags=re.IGNORECASE,
+    )
+
+    @classmethod
+    def _has_noop_replacement(cls, text: str) -> bool:
+        for match in cls._NOOP_PAIR_PATTERN.finditer(text):
+            left = cls._normalize_for_compare(match.group(1))
+            right = cls._normalize_for_compare(match.group(2))
+            if left and left == right:
+                return True
+        return False
+
+    @classmethod
+    def _detect_classic_l2_grammar(cls, transcript: str) -> VisualCard | None:
+        """Red de seguridad determinista para calcos L2 español->inglés inequívocos."""
+        text = transcript.strip()
+        if not text:
+            return None
+
+        rules: list[tuple[re.Pattern[str], Any, str]] = [
+            (
+                re.compile(r"\bI have (\d+|eighteen|nineteen|twenty|thirty|forty|fifty|\w+) years(?:\s+old)?\b", re.IGNORECASE),
+                r"I am \1 years old",
+                "En inglés la edad se expresa con 'to be' ('I am ... years old'), no con 'have'.",
+            ),
+            (
+                re.compile(r"\b(he|she|it)\s+don't\b", re.IGNORECASE),
+                lambda m: f"{m.group(1)} doesn't",
+                "En tercera persona singular ('he/she/it') se usa 'doesn't', no 'don't'.",
+            ),
+            (
+                re.compile(r"\bin home\b", re.IGNORECASE),
+                "at home",
+                "En inglés se dice 'at home', no 'in home'.",
+            ),
+            (
+                re.compile(r"\b(?:I am|I'm)\s+agree\b", re.IGNORECASE),
+                "I agree",
+                "'Agree' es un verbo: se dice 'I agree', sin el verbo 'to be'.",
+            ),
+            (
+                re.compile(r"\bpeople is\b", re.IGNORECASE),
+                "people are",
+                "'People' es plural en inglés: concuerda con 'are', no con 'is'.",
+            ),
+            (
+                re.compile(r"\bdepend(s)? of\b", re.IGNORECASE),
+                lambda m: f"depend{m.group(1) or ''} on",
+                "En inglés se dice 'depend on', no 'depend of'.",
+            ),
+            (
+                re.compile(r"\bmarried with\b", re.IGNORECASE),
+                "married to",
+                "En inglés se dice 'married to', no 'married with'.",
+            ),
+            (
+                re.compile(r"\b(I|you|we|they)\s+no\s+(eat|go|like|want|have|know|speak|understand|work|study)\b", re.IGNORECASE),
+                lambda m: f"{m.group(1)} don't {m.group(2)}",
+                "Para negar verbos en inglés usa 'don't' o 'didn't', no solo 'no'.",
+            ),
+        ]
+        irregular_past = {
+            "buyed": "bought",
+            "goed": "went",
+            "eated": "ate",
+            "taked": "took",
+            "maked": "made",
+            "writed": "wrote",
+            "speaked": "spoke",
+        }
+        past_pattern = re.compile(r"\b(" + "|".join(irregular_past) + r")\b", re.IGNORECASE)
+        if past_pattern.search(text):
+            fixed = past_pattern.sub(lambda m: irregular_past[m.group(1).lower()], text)
+            if cls._normalize_for_compare(fixed) != cls._normalize_for_compare(text):
+                return VisualCard(
+                    correction=fixed,
+                    category=CorrectionCategory.GRAMMAR,
+                    explanation="Usa la forma irregular del pasado en lugar de añadir '-ed'.",
+                )
+
+        for pattern, repl, explanation in rules:
+            if pattern.search(text):
+                fixed = pattern.sub(repl, text)
+                if cls._normalize_for_compare(fixed) != cls._normalize_for_compare(text):
+                    return VisualCard(
+                        correction=fixed,
+                        category=CorrectionCategory.GRAMMAR,
+                        explanation=explanation,
+                    )
+        return None
+
+    @classmethod
+    def _sanitize_explanation(
+        cls,
+        explanation: str,
+        transcript: str,
+        category: CorrectionCategory,
+    ) -> str:
+        cleaned = re.sub(r"\s+", " ", explanation).strip(" ,;")
+        if cleaned and cleaned[-1] not in ".!?":
+            cleaned = f"{cleaned}."
+
+        transcript_norm = cls._normalize_for_compare(transcript)
+        transcript_tokens = set(transcript_norm.split())
+        citation_pattern = re.compile(
+            r"""(?:en lugar de|en vez de|instead of|más natural que|\bno)\s+['"“]([^'"”]+)['"”]""",
+            flags=re.IGNORECASE,
+        )
+
+        kept_sentences: list[str] = []
+        removed_any = False
+        removed_noop = False
+        for sent in re.split(r"(?<=[.!?])\s+", cleaned) if cleaned else []:
+            sent = sent.strip()
+            if not sent:
+                continue
+            is_noop = cls._has_noop_replacement(sent)
+            hallucinated = is_noop
+            if not hallucinated:
+                for match in citation_pattern.finditer(sent):
+                    cited_norm = cls._normalize_for_compare(match.group(1))
+                    if not cited_norm:
+                        continue
+                    cited_words = cited_norm.split()
+                    if len(cited_words) == 1:
+                        if cited_words[0] not in transcript_tokens:
+                            hallucinated = True
+                            break
+                    elif cited_norm not in transcript_norm:
+                        hallucinated = True
+                        break
+            if hallucinated:
+                removed_any = True
+                if is_noop:
+                    removed_noop = True
+            else:
+                kept_sentences.append(sent)
+
+        result = " ".join(kept_sentences).strip()
+        if result:
+            return result
+        if removed_noop and category == CorrectionCategory.GRAMMAR:
+            return ""
+        if removed_any or not cleaned:
+            if category == CorrectionCategory.PRAGMATICS:
+                return "En este registro resulta más adecuada y natural la formulación sugerida."
+            return "Revisa la estructura sugerida para que la frase sea correcta y natural en inglés."
+        return cleaned
+
     def _parse_with_degradation(
         self, raw_output: str, transcript: str, profile: SessionProfile
     ) -> TutorResponse:
@@ -327,6 +560,7 @@ class CognitiveOrchestrator:
         if not isinstance(oral, str) or not oral.strip():
             raise ValueError("oral_response ausente o vacío.")
 
+        card_validation_failed = False
         try:
             if isinstance(data.get("visual_card"), dict):
                 visual_card = VisualCard.model_validate(data["visual_card"])
@@ -342,17 +576,58 @@ class CognitiveOrchestrator:
                 visual_card = VisualCard()
         except ValidationError:
             visual_card = VisualCard()
+            card_validation_failed = True
 
-        # Evita falsos errores visuales si el LLM marcó error con la misma frase, sin contenido o dijo 'ok'.
+        # Evita falsos errores, fugas de `oral_response` en `correction` o explicaciones alucinadas.
         if visual_card.category == CorrectionCategory.OK:
             visual_card = VisualCard()
-        elif not visual_card.correction.strip() and not visual_card.explanation.strip():
-            visual_card = VisualCard()
-        elif visual_card.correction.strip() and (
-            self._normalize_for_compare(visual_card.correction)
-            == self._normalize_for_compare(transcript)
-        ):
-            visual_card = VisualCard()
+        else:
+            corr_clean = re.sub(r"\s+", " ", visual_card.correction).strip(" ,")
+            exp_clean = re.sub(r"\s+", " ", visual_card.explanation).strip(" ,;")
+            user_norm = self._normalize_for_compare(transcript)
+
+            if self._looks_like_spanish_explanation(corr_clean):
+                if not exp_clean:
+                    exp_clean = corr_clean
+                corr_clean = ""
+
+            if not corr_clean:
+                visual_card = VisualCard()
+            elif self._normalize_for_compare(corr_clean) == user_norm:
+                visual_card = VisualCard()
+            elif visual_card.category == CorrectionCategory.GRAMMAR and (
+                user_norm in self._TRIVIAL_VALID_PHRASES
+                or (
+                    len(user_norm.split()) >= 4
+                    and self._word_overlap_ratio(transcript, corr_clean) < 0.35
+                )
+            ):
+                visual_card = VisualCard()
+            elif (
+                (
+                    self._text_similarity(corr_clean, oral) >= 0.72
+                    and self._text_similarity(corr_clean, transcript) < 0.45
+                )
+                or self._looks_like_tutor_answer(corr_clean, transcript)
+            ):
+                visual_card = VisualCard()
+            else:
+                sanitized_exp = self._sanitize_explanation(
+                    exp_clean, transcript, visual_card.category
+                )
+                if not sanitized_exp:
+                    visual_card = VisualCard()
+                else:
+                    visual_card = VisualCard(
+                        correction=corr_clean,
+                        category=visual_card.category,
+                        explanation=sanitized_exp,
+                    )
+
+        if not card_validation_failed and visual_card.category == CorrectionCategory.OK:
+            l2_card = self._detect_classic_l2_grammar(transcript)
+            if l2_card is not None:
+                visual_card = l2_card
 
         default_rate = self._default_rate(profile)
         try:
